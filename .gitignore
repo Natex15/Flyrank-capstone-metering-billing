@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Compiled TypeScript
+dist/
+build/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Testing
+coverage/
+
+# Logs
+*.log
+
+# Operating system
+.DS_Store
+
+# Local development tools
+.vscode/
+.idea/
+.codex/
+.agents/
+.aws/
