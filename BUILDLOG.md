@@ -64,3 +64,49 @@
 - I changed how price should be in integers to avoid floating point arithmetic errors.
 - I also added more constraints to some columns in the tables to ensure data integrity.
 - I also added composite unique constraint to the usage_events table to prevent duplicate usage for the same api_call.
+- I initially thought both user_id and tenant_id should be unique in tenant_memberships, but I realized only user_id should be unique so a user can only belong to one tenant while a tenant can still have multiple users.
+- I corrected my understanding of why usage is tied to tenants instead of individual users. Since the tenant owns the subscription and quota is shared across its members, tying it to the tenant also keeps the billing history even if a user account is deleted.
+- I realized we need to verify a JWT and not just check if it can be decoded, because even an invalid or forged token can have a readable payload.
+- I initially answered 401 when an authenticated user has no tenant membership, but it should be 403 since they already have a valid access token and are just missing authorization to access a tenant.
+
+### Session 3 - API Design
+
+**Date:** 2026-12-22
+
+**What I worked on**
+
+- Reviewed the Supabase Auth and tenant membership reinforcement exercises.
+- Documented the `POST /generate` endpoint contract in `docs/API.md` including headers, validation rules, idempotency behavior, quota enforcement, and error responses.
+- Documented the `GET /usage` endpoint contract in `docs/API.md` including UTC monthly boundaries, usage and cost structure, downgrade behavior, and empty usage handling.
+- Documented `POST /checkout`, `POST /webhooks/stripe`, subscription and quota policies, and the standardized error format in `docs/API.md`.
+
+**How AI helped**
+
+- Explained how idempotency should work
+- Helped me design the headers for the API request
+- Helped me think about edge cases for the API requests
+
+**What I learned**
+
+- I learned that the client has to generate the `Idempotency-Key` instead of the backend, because otherwise retries would get a new key every time and the server wouldn't know they belong to the same request.
+- I learned why we validate requests in multiple layers: Zod for clear client errors, the business service for quota and subscription checks, and PostgreSQL for persistent data integrity.
+- I learned that an identical retry should return the original stored `response_body` instead of recalculating newer totals, and reusing the same key with different request data should return `409 Conflict`.
+- I learned that API call and token quotas are checked independently, and if either one is exceeded we reject the whole request with `429 Too Many Requests` (with a `Retry-After` header) without recording partial usage.
+- I learned that after a plan downgrade, we should keep the tenant's historical usage and clamp `remaining` to `0` (`Math.max(0, limit - used)`) so we don't show negative remaining quota.
+- I learned that a tenant with no usage events yet should still get a `200 OK` from `GET /usage` with `0` used, full remaining allowance, and `0` cost, and in PostgreSQL we should use `COALESCE(SUM(...), 0)` so empty totals don't come back as `NULL`.
+- I learned how concurrent requests for the same tenant can race on quota checks and how PostgreSQL row-level locking (`SELECT ... FOR UPDATE` inside a transaction) serializes requests per tenant so the second request waits until the first one commits, without blocking other tenants.
+- I learned that when both API call and token quotas are exceeded at once, checking API calls first and tokens second keeps the error response deterministic and easy to test.
+- I learned how Stripe Checkout sessions work and why creating a session should not upgrade the tenant right away. The backend controls the `stripe_price_id` from the `plans` table, returns the Checkout URL, and waits for a verified webhook before updating the subscription.
+- I learned about eventual consistency in asynchronous payment confirmation: there is a short gap between when the user finishes paying on Stripe and when the background worker finishes updating the local subscription.
+- I learned what makes webhook delivery reliable: verifying the `Stripe-Signature` against the raw unparsed request body, durably storing supported events in `webhook_events` before returning `200 OK` (or returning `503` if the database is down so Stripe retries), deduplicating deliveries with `stripe_event_id`, and retrying failed background jobs up to 3 times before alerting.
+- I learned that Stripe webhooks can arrive out of order, so the worker shouldn't blindly apply event payloads in arrival order. Instead it fetches the current subscription state from Stripe, checks tenant ownership, and makes sure old subscription IDs can't overwrite newer ones.
+- I learned that updating `subscriptions` and marking a webhook event as `processed` must happen inside one PostgreSQL transaction (atomicity), so if the worker crashes midway both changes roll back instead of leaving the database half-updated.
+- I learned the difference between HTTP `402` and `429` (`402` is when a `past_due` or `unpaid` subscription needs payment before generating, while `429` is when an active plan hits its monthly quota) and why `GET /usage` should still work when a subscription is `past_due`, along with keeping all API errors in one consistent format that never leaks secrets, SQL, or stack traces.
+
+**What I changed or corrected**
+
+- In the reinforcement review, I answered with the used amount (750) instead of the remaining amount (250) on the deleted-user question and only wrote the used amount on the shared billing question, so I made sure to clearly distinguish `used`, `limit`, and `remaining` in the API responses.
+- I also forgot to include the `401 Unauthorized` status code when explaining failed JWT verification, so I made sure to document the exact HTTP status codes for auth and error cases in `docs/API.md`.
+- I initially thought about using a 1-2 millisecond delay/queue for concurrent requests of the same tenant, but I realized a timer doesn't guarantee the first request has finished updating the database and wouldn't work across multiple servers, so PostgreSQL row-level locking (`FOR UPDATE`) is much safer.
+- I caught a small addition mistake in my checkpoint token calculation (4,500 + 2,500 = 7,000, not 6,700) and forgot to include the 0 usage cost for an empty tenant, and I cleaned up `docs/API.md` to specify quota error priority, clarify non-integer numeric validation, and mark pricing rates as provisional.
+- I made sure all error codes across `POST /generate`, `GET /usage`, `POST /checkout`, and `POST /webhooks/stripe` match the standardized error table and follow a clear processing order (idempotency check before subscription status and quota checks).

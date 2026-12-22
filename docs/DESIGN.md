@@ -124,6 +124,22 @@ Businesses that offer AI-powered products or services need a reliable way to tra
 - Preserve exhausted events as `failed` and generate a failure alert.
 - Recover abandoned processing attempts after a timeout.
 
+### 2.6 Tenant Memberships
+
+| Column | Data Type | Constraints | Description |
+| ------ | --------- | ----------- | ----------- |
+| id | UUID | PRIMARY KEY, DEFAULT gen_random_uuid() | Unique membership identifier |
+| user_id | UUID | NOT NULL, UNIQUE, REFERENCES auth.users(id) ON DELETE CASCADE | Supabase Auth user foreign key (at most one tenant per user) |
+| tenant_id | UUID | NOT NULL, REFERENCES tenants(id) ON DELETE RESTRICT | Tenant foreign key (multiple users may belong to the same tenant) |
+| role | TEXT | NOT NULL | Application role within the tenant (`owner` or `member`) |
+| created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Membership creation timestamp |
+
+**Table-level constraints**
+
+| Name | Type | Expression | Description |
+| ---- | ---- | ---------- | ----------- |
+| chk_tenant_memberships_role | CHECK | `role IN ('owner', 'member')` | Role must be either `owner` or `member` |
+
 ## 3. Database Indexes
 
 | Index Name | Table | Columns | Purpose |
@@ -132,17 +148,32 @@ Businesses that offer AI-powered products or services need a reliable way to tra
 | idx_subscriptions_plan_id | subscriptions | (plan_id) | Fast lookup of subscriptions by plan and `ON DELETE RESTRICT` checks on `plans` |
 | idx_webhook_events_tenant_id | webhook_events | (tenant_id) | Fast lookup of webhook events for a specific tenant and `ON DELETE RESTRICT` checks on `tenants` |
 | idx_webhook_events_retry_queue | webhook_events | (status, next_attempt_at) `WHERE status IN ('pending', 'failed') AND attempts < 3` | Efficiently selects pending events and scheduled retries that have remaining attempts |
+| idx_tenant_memberships_tenant_id | tenant_memberships | (tenant_id) | Fast lookup of all members belonging to a tenant and `ON DELETE RESTRICT` checks on `tenants` |
 
-> Note: PostgreSQL automatically creates unique B-tree indexes for `UNIQUE` constraints, so no separate manual indexes are needed for `subscriptions(tenant_id)`, `webhook_events(stripe_event_id)`, or `usage_events(tenant_id, idempotency_key)`.
+> Note: PostgreSQL automatically creates unique B-tree indexes for `UNIQUE` constraints, so no separate manual indexes are needed for `subscriptions(tenant_id)`, `webhook_events(stripe_event_id)`, `usage_events(tenant_id, idempotency_key)`, or `tenant_memberships(user_id)`.
 
 ## 4. Entity Relationship Diagram
 
 ```mermaid
 erDiagram
+    auth_users ||--o| tenant_memberships : "has"
+    tenants ||--o{ tenant_memberships : "contains"
     tenants ||--o| subscriptions : "has"
     plans ||--o{ subscriptions : "assigned to"
     tenants ||--o{ usage_events : "generates"
     tenants |o--o{ webhook_events : "receives"
+
+    auth_users {
+        uuid id PK "Supabase-managed auth.users"
+    }
+
+    tenant_memberships {
+        uuid id PK "default gen_random_uuid()"
+        uuid user_id FK,UK "NOT NULL, ON DELETE CASCADE"
+        uuid tenant_id FK "NOT NULL, ON DELETE RESTRICT"
+        text role "NOT NULL, owner|member"
+        timestamptz created_at "NOT NULL, default now()"
+    }
 
     tenants {
         uuid id PK "default gen_random_uuid()"
