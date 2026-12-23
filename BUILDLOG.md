@@ -111,3 +111,27 @@
 - I initially thought about using a 1-2 millisecond delay/queue for concurrent requests of the same tenant, but I realized a timer doesn't guarantee the first request has finished updating the database and wouldn't work across multiple servers, so PostgreSQL row-level locking (`FOR UPDATE`) is much safer.
 - I caught a small addition mistake in my checkpoint token calculation (4,500 + 2,500 = 7,000, not 6,700) and forgot to include the 0 usage cost for an empty tenant, and I cleaned up `docs/API.md` to specify quota error priority, clarify non-integer numeric validation, and mark pricing rates as provisional.
 - I made sure all error codes across `POST /generate`, `GET /usage`, `POST /checkout`, and `POST /webhooks/stripe` match the standardized error table and follow a clear processing order (idempotency check before subscription status and quota checks).
+
+### Session 4 - Finalizing System Design
+
+**Date:** 2026-12-23
+
+**What I worked on**
+
+- Reorganized the Phase 1 documentation by renaming the detailed schema document from `docs/DESIGN.md` to `docs/DATABASE.md`.
+- Wrote a concise one-page system design overview in `docs/DESIGN.md` covering problem statement, technology stack, data model, API surface, layered architecture, idempotency and concurrency strategy, plan limits, and non-goals.
+- Linked `docs/DESIGN.md` directly to `docs/DATABASE.md` and `docs/API.md` to avoid duplicating detailed specifications.
+
+**How AI helped**
+
+- Helped structure the one-page system design document cleanly around the core architectural, idempotency, and concurrency decisions.
+- Verified consistency across `docs/DESIGN.md`, `docs/DATABASE.md`, and `docs/API.md`.
+
+**What I learned**
+
+- Keeping a concise top-level `DESIGN.md` that links out to dedicated `DATABASE.md` and `API.md` specs makes the architecture easy to review while keeping detailed schemas and contracts maintainable in one place.
+- Expressing the metering flow as an explicit `BEGIN ... COMMIT` PostgreSQL transaction with tenant-level `SELECT FOR UPDATE` clarifies how idempotency checks, quota enforcement, and usage insertion stay atomic under concurrent load.
+
+**What I changed or corrected**
+
+- Separated the detailed database specification into `docs/DATABASE.md` (updating its heading to Database Design) so `docs/DESIGN.md` serves purely as the high-level system design summary completing Phase 1.

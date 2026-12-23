@@ -2,235 +2,106 @@
 
 ## 1. Problem Statement
 
-Businesses that offer AI-powered products or services need a reliable way to track customer API calls and AI token consumption, enforce monthly subscription limits, and calculate usage costs. This application records billable activity for each tenant while preventing duplicate charges caused by retried requests. It supports Free and Pro subscription plans and uses Stripe test mode to manage subscription changes. Accurate metering ensures customers are charged fairly and cannot exceed their allocated resources.
+AI-powered SaaS products require an accurate, tenant-isolated system to meter API calls and token consumption, enforce monthly plan limits, calculate usage costs, and synchronize subscription state with a billing provider. This backend service tracks billable usage per tenant, prevents duplicate charges from retried requests, enforces Free and Pro monthly quotas under concurrent load, computes integer microdollar usage costs, and manages subscription lifecycle changes through Stripe test mode.
 
-## 2. Database Design
+## 2. Technology Stack
 
-### 2.1 Tenants
+- **Runtime & Language:** Node.js, TypeScript (ESM / `NodeNext`)
+- **HTTP & Validation:** Express.js, Zod
+- **Database & Auth:** PostgreSQL via `pg` (hosted on Supabase), Supabase Auth (JWT verification)
+- **Billing:** Stripe (test mode Checkout Sessions and signed Webhooks)
+- **Testing:** Vitest, Supertest
 
-| Column | Data Type | Constraints | Description |
-| ------ | --------- | ----------- | ----------- |
-| id | UUID | PRIMARY KEY, default gen_random_uuid() | Unique tenant identifier |
-| name | TEXT | NOT NULL | Organization name |
-| stripe_customer_id | TEXT | UNIQUE, NULLABLE | Stripe customer identifier |
-| created_at | TIMESTAMPTZ | NOT NULL, default now() | Creation timestamp |
-| updated_at | TIMESTAMPTZ | NOT NULL, default now() | Last modification timestamp |
+## 3. Data Model
 
-### 2.2 Plans
+The relational schema separates tenant identity, membership authorization, plan definitions, active subscriptions, billable usage history, and durable webhook ingestion across six PostgreSQL tables:
 
-| Column | Data Type | Constraints | Description |
-| ------ | --------- | ----------- | ----------- |
-| id | UUID | PRIMARY KEY, DEFAULT gen_random_uuid() | Unique plan identifier |
-| name | TEXT | UNIQUE, NOT NULL | Plan name |
-| monthly_api_limit | INTEGER | NOT NULL, CHECK (monthly_api_limit >= 0) | Monthly API call limit |
-| monthly_token_limit | INTEGER | NOT NULL, CHECK (monthly_token_limit >= 0) | Monthly token usage limit |
-| monthly_price_cents | INTEGER | NOT NULL, DEFAULT 0, CHECK (monthly_price_cents >= 0) | Price for the monthly subscription in cents |
-| stripe_price_id | TEXT | UNIQUE | Stripe price identifier for paid subscription (nullable for free plans) |
-| created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Creation timestamp |
-| updated_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Last modification timestamp |
+- **`tenants`** — Organization records and optional `stripe_customer_id`.
+- **`tenant_memberships`** — Maps each Supabase `auth.users` ID (unique) to one tenant with an application role (`owner` or `member`).
+- **`plans`** — Reusable plan definitions (`Free`, `Pro`), monthly quotas, integer `monthly_price_cents`, and `stripe_price_id` for paid tiers.
+- **`subscriptions`** — One-to-one tenant subscription state (`active`, `past_due`, `unpaid`, `canceled`), `stripe_sub_id`, and billing period bounds.
+- **`usage_events`** — Immutable billable records storing `api_calls`, token breakdowns (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`), `idempotency_key`, and original `response_body`.
+- **`webhook_events`** — Durable queue of verified Stripe events keyed by unique `stripe_event_id`, with `status`, `attempts` (max 3), `last_attempt_at`, `next_attempt_at`, and `processed_at`.
 
-**Table-level constraints**
+For full table definitions, constraints, indexes, triggers, and the ERD, see [Database Schema](./DATABASE.md).
 
-| Name | Type | Expression | Description |
-| ---- | ---- | ---------- | ----------- |
-| chk_plans_stripe_price_required | CHECK | `monthly_price_cents = 0 OR stripe_price_id IS NOT NULL` | Paid plans must specify a Stripe price ID |
+## 4. API Surface
 
-**Additional Business Rule**
-- A plan cannot change between free and paid classifications after creation. Subscription upgrades and downgrades are performed by changing the subscription's plan reference.
+| Method | Endpoint | Auth / Role | Purpose |
+| ------ | -------- | ----------- | ------- |
+| `GET` | `/health` | Public | Verify service availability |
+| `POST` | `/generate` | Supabase JWT (`member`, `owner`) | Simulate a billable AI request, enforce quotas, and record usage |
+| `GET` | `/usage` | Supabase JWT (`member`, `owner`) | Return current UTC monthly usage, remaining quotas, and usage costs |
+| `POST` | `/checkout` | Supabase JWT (`owner`) | Create a Stripe test-mode Checkout session for upgrading to `Pro` |
+| `POST` | `/webhooks/stripe` | Stripe signature | Verify and durably store Stripe subscription lifecycle events |
 
-### 2.3 Subscriptions
+Protected endpoints derive the tenant ID and role strictly from the verified JWT and `tenant_memberships` (client-supplied `tenantId` fields are rejected with `400`). For full request/response schemas, status codes, and policies, see [API Contract](./API.md).
 
-| Column | Data Type | Constraints | Description |
-| ------ | --------- | ----------- | ----------- |
-| id | UUID | PRIMARY KEY, DEFAULT gen_random_uuid() | Unique subscription identifier |
-| tenant_id | UUID | NOT NULL, UNIQUE, REFERENCES tenants(id) ON DELETE RESTRICT | Tenant foreign key |
-| plan_id | UUID | NOT NULL, REFERENCES plans(id) ON DELETE RESTRICT | Plan foreign key |
-| status | TEXT | NOT NULL | Status of the subscription |
-| stripe_sub_id | TEXT | UNIQUE | Stripe subscription identifier |
-| current_period_start | TIMESTAMPTZ | NULLABLE | Start of the current subscription period |
-| current_period_end | TIMESTAMPTZ | NULLABLE | End of the current subscription period |
-| created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Creation timestamp |
-| updated_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Last modification timestamp |
+## 5. Architecture
 
-**Table-level constraints**
+```text
+Client
+  |
+Express Routes
+  |
+Authentication & Validation
+  |
+Controllers
+  |
+Services
+  |
+Repositories
+  |
+Supabase PostgreSQL
 
-| Name | Type | Expression | Description |
-| ---- | ---- | ---------- | ----------- |
-| chk_subscriptions_status | CHECK | `status IN ('active', 'past_due', 'unpaid', 'canceled')` | Status must be one of the allowed values |
-| chk_subscriptions_period_valid | CHECK | `((current_period_start IS NULL AND current_period_end IS NULL) OR (current_period_start IS NOT NULL AND current_period_end IS NOT NULL)) AND (current_period_start < current_period_end)` | Both timestamps must be NULL or both must exist, with the start strictly earlier than the end. |
-
-**Cross-table rules**
-
-| Name | Mechanism | Rule | Description |
-| ---- | --------- | ---- | ----------- |
-| trg_subscriptions_stripe_sub_required | `BEFORE INSERT OR UPDATE` trigger | If `plans.monthly_price_cents > 0 `, then `stripe_sub_id IS NOT NULL AND current_period_start IS NOT NULL AND current_period_end IS NOT NULL` | Paid subscriptions must specify a Stripe subscription ID |
-
-
-### 2.4 Usage Events
-
-| Column | Data Type | Constraints | Description |
-| ------ | --------- | ----------- | ----------- |
-| id | UUID | PRIMARY KEY, DEFAULT gen_random_uuid() | Unique usage identifier |
-| tenant_id | UUID | NOT NULL, REFERENCES tenants(id) ON DELETE RESTRICT | Tenant foreign key |
-| idempotency_key | TEXT | NOT NULL | This is the key for fixing duplicate calls |
-| api_calls | INTEGER | NOT NULL, CHECK (api_calls = 1), DEFAULT 1 | Number of API calls |
-| input_tokens | INTEGER | NOT NULL, CHECK (input_tokens >= 0) | Number of input tokens |
-| cached_input_tokens | INTEGER | NOT NULL | Number of cached input tokens |
-| output_tokens | INTEGER | NOT NULL, CHECK (output_tokens >= 0) | Number of output tokens |
-| reasoning_tokens | INTEGER | NOT NULL | Number of reasoning tokens |
-| response_body | JSONB | NOT NULL | The response of the api call |
-| created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Creation timestamp |
-
-**Table-level constraints**
-
-| Name | Type | Expression | Description |
-| ---- | ---- | ---------- | ----------- |
-| uq_usage_events_tenant_idempotency_key | UNIQUE | `(tenant_id, idempotency_key)` | Prevents duplicate usage for the same api_call |
-| chk_usage_events_cached_input_tokens | CHECK | `cached_input_tokens >= 0 AND input_tokens >= cached_input_tokens` | The number of cached input tokens cannot be negative and cannot be greater than the total number of input tokens |
-| chk_usage_events_reasoning_tokens | CHECK | `reasoning_tokens >= 0 AND output_tokens >= reasoning_tokens` | The number of reasoning tokens cannot be negative and cannot be greater than the total number of output tokens |
-
-### 2.5 Webhook Events
-
-| Column | Data Type | Constraints | Description |
-| ------ | --------- | ----------- | ----------- |
-| id | UUID | PRIMARY KEY, DEFAULT gen_random_uuid() | Unique webhook identifier |
-| tenant_id | UUID | REFERENCES tenants(id) ON DELETE RESTRICT | Tenant foreign key |
-| stripe_event_id | TEXT | UNIQUE, NOT NULL | Stripe webhook event identifier |
-| type | TEXT | NOT NULL | Type of webhook event |
-| status | TEXT | NOT NULL, DEFAULT 'pending' | Status of webhook event |
-| payload | JSONB | NOT NULL | Verified Stripe event data required for processing |
-| processed_at | TIMESTAMPTZ | NULLABLE | Timestamp of when the webhook event was processed |
-| attempts | INTEGER | NOT NULL, DEFAULT 0, CHECK (attempts >= 0) | Number of attempts to process the webhook event |
-| error_message | TEXT | NULLABLE | Sanitized processing error without secrets or sensitive customer information |
-| last_attempt_at | TIMESTAMPTZ | NULLABLE | Timestamp when the most recent processing attempt began |
-| next_attempt_at | TIMESTAMPTZ | NULLABLE | Earliest timestamp at which a failed event may be retried |
-| created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Creation timestamp |
-
-**Table-level constraints**
-
-| Name | Type | Expression | Description |
-| ---- | ---- | ---------- | ----------- |
-| chk_webhook_events_status | CHECK | `status IN ('pending', 'processing', 'processed', 'failed')` | Status must be one of the allowed values |
-| chk_webhook_events_attempts | CHECK | `attempts <= 3` | Maximum number of attempts is 3 |
-| chk_webhook_events_processed_at | CHECK | `(status = 'processed' AND processed_at IS NOT NULL) OR (status <> 'processed' AND processed_at IS NULL)` | `processed_at` must be set if and only if the event status is `processed` |
-
-**Webhook Processing and Retry Policy**
-- Verify Stripe signatures before storing events.
-- Reject invalid signatures with HTTP 400.
-- Store verified events with a `pending` status.
-- Process events using a background worker.
-- Allow a maximum of three processing attempts.
-- Schedule retries after temporary processing failures.
-- Preserve exhausted events as `failed` and generate a failure alert.
-- Recover abandoned processing attempts after a timeout.
-
-### 2.6 Tenant Memberships
-
-| Column | Data Type | Constraints | Description |
-| ------ | --------- | ----------- | ----------- |
-| id | UUID | PRIMARY KEY, DEFAULT gen_random_uuid() | Unique membership identifier |
-| user_id | UUID | NOT NULL, UNIQUE, REFERENCES auth.users(id) ON DELETE CASCADE | Supabase Auth user foreign key (at most one tenant per user) |
-| tenant_id | UUID | NOT NULL, REFERENCES tenants(id) ON DELETE RESTRICT | Tenant foreign key (multiple users may belong to the same tenant) |
-| role | TEXT | NOT NULL | Application role within the tenant (`owner` or `member`) |
-| created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Membership creation timestamp |
-
-**Table-level constraints**
-
-| Name | Type | Expression | Description |
-| ---- | ---- | ---------- | ----------- |
-| chk_tenant_memberships_role | CHECK | `role IN ('owner', 'member')` | Role must be either `owner` or `member` |
-
-## 3. Database Indexes
-
-| Index Name | Table | Columns | Purpose |
-| ---------- | ----- | ------- | ------- |
-| idx_usage_events_tenant_created_at | usage_events | (tenant_id, created_at) | Efficiently aggregates usage per tenant over a billing period or monthly range (`created_at >= $start AND created_at < $end`) |
-| idx_subscriptions_plan_id | subscriptions | (plan_id) | Fast lookup of subscriptions by plan and `ON DELETE RESTRICT` checks on `plans` |
-| idx_webhook_events_tenant_id | webhook_events | (tenant_id) | Fast lookup of webhook events for a specific tenant and `ON DELETE RESTRICT` checks on `tenants` |
-| idx_webhook_events_retry_queue | webhook_events | (status, next_attempt_at) `WHERE status IN ('pending', 'failed') AND attempts < 3` | Efficiently selects pending events and scheduled retries that have remaining attempts |
-| idx_tenant_memberships_tenant_id | tenant_memberships | (tenant_id) | Fast lookup of all members belonging to a tenant and `ON DELETE RESTRICT` checks on `tenants` |
-
-> Note: PostgreSQL automatically creates unique B-tree indexes for `UNIQUE` constraints, so no separate manual indexes are needed for `subscriptions(tenant_id)`, `webhook_events(stripe_event_id)`, `usage_events(tenant_id, idempotency_key)`, or `tenant_memberships(user_id)`.
-
-## 4. Entity Relationship Diagram
-
-```mermaid
-erDiagram
-    auth_users ||--o| tenant_memberships : "has"
-    tenants ||--o{ tenant_memberships : "contains"
-    tenants ||--o| subscriptions : "has"
-    plans ||--o{ subscriptions : "assigned to"
-    tenants ||--o{ usage_events : "generates"
-    tenants |o--o{ webhook_events : "receives"
-
-    auth_users {
-        uuid id PK "Supabase-managed auth.users"
-    }
-
-    tenant_memberships {
-        uuid id PK "default gen_random_uuid()"
-        uuid user_id FK,UK "NOT NULL, ON DELETE CASCADE"
-        uuid tenant_id FK "NOT NULL, ON DELETE RESTRICT"
-        text role "NOT NULL, owner|member"
-        timestamptz created_at "NOT NULL, default now()"
-    }
-
-    tenants {
-        uuid id PK "default gen_random_uuid()"
-        text name "NOT NULL"
-        text stripe_customer_id UK "nullable"
-        timestamptz created_at "NOT NULL, default now()"
-        timestamptz updated_at "NOT NULL, default now()"
-    }
-
-    plans {
-        uuid id PK "default gen_random_uuid()"
-        text name UK "NOT NULL"
-        integer monthly_api_limit "NOT NULL, >= 0"
-        integer monthly_token_limit "NOT NULL, >= 0"
-        integer monthly_price_cents "NOT NULL, default 0, >= 0"
-        text stripe_price_id UK "nullable for free plans"
-        timestamptz created_at "NOT NULL, default now()"
-        timestamptz updated_at "NOT NULL, default now()"
-    }
-
-    subscriptions {
-        uuid id PK "default gen_random_uuid()"
-        uuid tenant_id FK,UK "NOT NULL, ON DELETE RESTRICT"
-        uuid plan_id FK "NOT NULL, ON DELETE RESTRICT"
-        text status "NOT NULL, active|past_due|unpaid|canceled"
-        text stripe_sub_id UK "nullable for free plans"
-        timestamptz current_period_start "nullable"
-        timestamptz current_period_end "nullable"
-        timestamptz created_at "NOT NULL, default now()"
-        timestamptz updated_at "NOT NULL, default now()"
-    }
-
-    usage_events {
-        uuid id PK "default gen_random_uuid()"
-        uuid tenant_id FK "NOT NULL, composite unique with idempotency_key"
-        text idempotency_key  "NOT NULL, composite unique with tenant_id"
-        integer api_calls "NOT NULL, default 1, = 1"
-        integer input_tokens "NOT NULL, >= 0"
-        integer cached_input_tokens "NOT NULL, 0..input_tokens"
-        integer output_tokens "NOT NULL, >= 0"
-        integer reasoning_tokens "NOT NULL, 0..output_tokens"
-        jsonb response_body "NOT NULL"
-        timestamptz created_at "NOT NULL, default now()"
-    }
-
-    webhook_events {
-        uuid id PK "default gen_random_uuid()"
-        uuid tenant_id FK "nullable, ON DELETE RESTRICT"
-        text stripe_event_id UK "NOT NULL"
-        text type "NOT NULL"
-        text status "NOT NULL, default pending"
-        jsonb payload "NOT NULL"
-        timestamptz processed_at "nullable"
-        integer attempts "NOT NULL, default 0, 0..3"
-        text error_message "nullable"
-        timestamptz last_attempt_at "nullable"
-        timestamptz next_attempt_at "nullable"
-        timestamptz created_at "NOT NULL, default now()"
-    }
+Stripe → Webhook → Event Storage → Background Worker
 ```
+
+The HTTP API uses a layered Express architecture separating routing, authentication/Zod validation, controllers, business rules, and SQL repositories. Stripe webhooks verify raw-body signatures before standard JSON parsing, persist verified events into `webhook_events`, and acknowledge delivery immediately; a background worker reconciles local `subscriptions` asynchronously against authoritative Stripe state (up to 3 total attempts with retry scheduling and timeout recovery).
+
+## 6. Idempotency and Concurrency Strategy
+
+To guarantee exactly-once metering and prevent race conditions across concurrent requests or retried deliveries, the system relies on six core decisions:
+
+- **Composite uniqueness on `(tenant_id, idempotency_key)`** — Enforced in PostgreSQL on `usage_events`, allowing different tenants to independently use the same key without colliding while preventing duplicate charges per tenant.
+- **Original successful responses stored in `response_body`** — Identical retries replay the exact stored `200 OK` JSON payload without recounting usage; reusing a key with different validated inputs returns `409 Conflict`.
+- **Duplicate detection before quota enforcement** — Existing keys are checked before subscription status and quota checks so retrying a previously succeeded request still replays safely even if quotas are now exhausted.
+- **PostgreSQL transactions with tenant-level `SELECT FOR UPDATE`** — Locking the tenant row serializes concurrent `/generate` requests for the same tenant without blocking other tenants.
+- **Atomic quota checking and usage recording** — Reading subscription/plan state, aggregating current UTC monthly usage, checking API and token limits, and inserting the usage event execute inside a single transaction.
+- **Unique Stripe event IDs and atomic subscription synchronization** — `webhook_events.stripe_event_id` deduplicates redeliveries, and the worker updates `subscriptions` and marks the webhook event `processed` within one database transaction (and `POST /checkout` uses a tenant-scoped Stripe idempotency key).
+
+Metering transactions follow this sequence:
+
+```sql
+BEGIN;
+
+-- Lock the tenant row using SELECT FOR UPDATE.
+-- Check for an existing idempotency key.
+-- Retrieve subscription and plan.
+-- Calculate current monthly usage.
+-- Check both quotas.
+-- Insert the usage event and original response.
+
+COMMIT;
+```
+
+If any check or write fails, the transaction rolls back so no partial usage is recorded and no idempotency key is consumed.
+
+## 7. Plan Limits
+
+| Plan | API calls/month | Tokens/month | Proposed subscription price |
+|---|---:|---:|---:|
+| Free | 1,000 | 100,000 | $0 |
+| Pro | 10,000 | 1,000,000 | $10 |
+
+Quotas are enforced independently over the current UTC calendar month `[period.start, period.end)`. Historical usage is preserved across upgrades and downgrades, with remaining allowance clamped at `0`.
+
+## 8. Non-Goals
+
+The following capabilities are outside the scope of this capstone:
+
+- Live payments.
+- Actual AI model integration.
+- Invoice generation.
+- Proration.
+- Overage billing.
