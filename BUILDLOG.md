@@ -162,3 +162,59 @@
 **What I changed or corrected**
 
 - Configured `package.json` directly with `"name": "flyrank-capstone-metering-billing"` since the workspace folder name contains `&`, which `npm init -y` rejects as an invalid package name.
+
+### Session 6 - Supabase Setup, Migrations, and Seed Data
+
+**Date:** 2026-12-23
+
+**What I worked on**
+
+- Updated `.env.example` and configured `.env` for Supabase and PostgreSQL while verifying `.env` is ignored by Git.
+- Implemented Zod environment validation in `src/config/env.ts` and updated `src/server.ts` to use the validated `env.PORT`.
+- Implemented the shared PostgreSQL connection pool in `src/config/database.ts` with verified TLS settings and an idle client error handler.
+- Wrote the seven SQL migration files under `database/migrations/` covering `tenants`, `plans`, `subscriptions`, `usage_events`, `webhook_events`, `tenant_memberships`, indexes, triggers, and RLS/privilege restrictions.
+- Created `database/seeds/001_seed_demo_data.sql` for the Free and Pro plans, Company A and Company B tenants, and their initial active Free subscriptions.
+- Implemented `scripts/test-db.ts`, `scripts/migrate.ts`, and `scripts/seed.ts`, and wired `db:test`, `db:migrate`, and `db:seed` in `package.json`.
+
+**How AI helped**
+
+- Helped translate the table constraints, indexes, and trigger rules from `docs/DATABASE.md` into PostgreSQL migration scripts.
+- Helped design the transaction-safe migration and seed runners and diagnose the IPv6 connection timeout with Supabase's direct connection host.
+
+**What I learned**
+
+- I learned that `pg` connection pools let requests share a bounded number of database connections instead of opening a new connection per HTTP request, and that multi-statement transactions must run on a single checked-out `PoolClient` rather than separate `pool.query()` calls.
+- I learned why we need to enable Row Level Security and `REVOKE ALL` from `anon` and `authenticated` on our billing tables and `schema_migrations` in Supabase, since direct client access should be blocked while the Express backend handles tenant-scoped authorization.
+- I learned how PostgreSQL triggers enforce cross-table and update-only rules that plain `CHECK` constraints cannot express, like requiring `stripe_sub_id` and billing period timestamps for paid plans and blocking plans from switching between free and paid after creation.
+- I learned that making seed scripts idempotent with fixed UUIDs and `ON CONFLICT ... DO NOTHING` lets us rerun seeds safely without creating duplicates or wiping out a tenant's later Pro upgrade.
+- I learned that `DATABASE_URL` validation should never dump raw env values on failure, and that stripping `sslmode` query params before passing explicit `ssl: { rejectUnauthorized: true }` options prevents `pg` from silently overriding TLS settings.
+
+**What I changed or corrected**
+
+- I initially put the `current_period_start < current_period_end` check next to the nullable checks using `AND`, so in the SQL migration I grouped it cleanly inside the `NOT NULL` branch of `chk_subscriptions_period_valid` instead of relying on SQL `NULL`/`UNKNOWN` behavior.
+- When running `npm run db:test`, I hit a connection timeout because `.env` used Supabase's direct connection host (`db.<project>.supabase.co`), which is IPv6-only on this network. I noted that `.env` needs the IPv4-compatible Session pooler URL on port `5432` before re-running `db:test`, `db:migrate`, and `db:seed`.
+
+### Session 7 - Pooler TLS Verification and Database Migration Run
+
+**Date:** 2026-12-23
+
+**What I worked on**
+
+- Switched `DATABASE_URL` in `.env` to Supabase's IPv4-compatible Session pooler on port `5432`.
+- Added Supabase's official `prod-ca-2021.crt` root CA certificate under `database/certs/` and wired `src/config/database.ts` to verify TLS against it instead of disabling certificate verification.
+- Ran `npm run db:test`, `npm run db:migrate` twice, and `npm run db:seed` twice against Supabase, then verified all tables, RLS status, triggers, plans, and tenant subscriptions.
+- Recorded sanitized verification results in `EVIDENCE.md` and added project guidelines to `AGENTS.md`.
+
+**How AI helped**
+
+- Helped diagnose the `SELF_SIGNED_CERT_IN_CHAIN` TLS error with the Supabase pooler and configure verified TLS using Supabase's root CA certificate.
+- Verified the database tables, triggers, RLS flags, and idempotent migration/seed runs.
+
+**What I learned**
+
+- I learned that Supabase's pooler uses Supabase's own root CA (`Supabase Root 2021 CA`), which Node.js does not trust by default. Passing the official `prod-ca-2021.crt` certificate into `pg`'s `ssl.ca` option lets us keep `rejectUnauthorized: true` enabled instead of turning off TLS verification.
+- I confirmed in practice that running `npm run db:migrate` a second time applies `0` migrations and running `npm run db:seed` twice leaves `Free`, `Pro`, `Company A`, and `Company B` with no duplicate rows.
+
+**What I changed or corrected**
+
+- Updated `src/config/database.ts` to load `database/certs/prod-ca-2021.crt` by default (with optional `DATABASE_SSL_CA_PATH` override) so verified TLS works cleanly with Supabase's Session pooler.
