@@ -449,7 +449,7 @@ Idempotency-Key: checkout-9f4e2a10-6b8c-4d1e-9a3f-1c2b3d4e5f6a
   - If the tenant already has a `stripe_customer_id`, the backend passes it when creating the Stripe Checkout session.
   - If the tenant does not have a `stripe_customer_id` yet, the backend creates a Stripe customer in a retry-safe manner (or creates one through Stripe Checkout) and persists the returned customer ID on `tenants`.
   - The session also sets `client_reference_id` to the tenant's ID and configures server-side `success_url` and `cancel_url`.
-- **Subscription state check:** If the tenant already has an active `Pro` subscription, the request is rejected with `409 Conflict` (`ALREADY_SUBSCRIBED`).
+- **Subscription state check:** If the tenant already has an active `Pro` subscription, or an existing unresolved paid `Pro` subscription (`past_due` or `unpaid`) requiring payment recovery, the request is rejected with `409 Conflict` (`ALREADY_SUBSCRIBED`) so the tenant cannot initiate another independent upgrade Checkout while an existing paid subscription remains open or unresolved.
 
 ### 7.5 Successful Response
 
@@ -489,7 +489,7 @@ Checkout idempotency prevents network retries or repeated clicks from creating m
 | `400` | `VALIDATION_ERROR` | Invalid or missing `plan`, missing/invalid `Idempotency-Key`, or unexpected fields (e.g., `price`, `stripePriceId`, `tenantId`) |
 | `401` | `UNAUTHORIZED` | Missing, invalid, or expired Supabase access token |
 | `403` | `FORBIDDEN` | Authenticated user has no tenant membership or is a `member` instead of an `owner` |
-| `409` | `ALREADY_SUBSCRIBED` | Tenant already has an active `Pro` subscription |
+| `409` | `ALREADY_SUBSCRIBED` | Tenant already has an active `Pro` subscription or an unresolved paid subscription (`past_due` or `unpaid`) requiring payment recovery |
 | `409` | `CHECKOUT_IN_PROGRESS` | Another distinct payable Checkout session is already pending for this tenant |
 | `409` | `IDEMPOTENCY_KEY_CONFLICT` | `Idempotency-Key` was already used with conflicting request parameters |
 | `500` | `INTERNAL_SERVER_ERROR` | Unexpected application error |
@@ -576,13 +576,28 @@ Returned once a supported event is durably stored in `webhook_events`, when a ve
 
 ### 8.6 Background Processing
 
-- **Asynchronous worker:** A background worker claims `pending` events from `webhook_events` and reconciles the tenant's local `subscriptions` record (eventual consistency).
-- **Retries and failure alerts:**
-  - Temporary failures increment `attempts` (up to a maximum of `3` attempts) and schedule a retry via `next_attempt_at`.
-  - Abandoned `processing` attempts are recovered after a timeout so crashed workers do not leave events stuck.
+- **Eligible event selection:** A background worker polls `webhook_events` and reconciles the tenant's local `subscriptions` record (eventual consistency). The worker selects both:
+  - New `pending` events ready for their initial processing attempt.
+  - Eligible `failed` events whose `next_attempt_at` has arrived (`next_attempt_at <= now()`) and whose `attempts` remain below `3` (`attempts < 3`).
+- **Concurrency-safe claiming and attempt tracking:** Before processing begins, the worker claims an eligible event in a concurrency-safe database operation and commits the claim so no other worker processes the same row concurrently:
+  - Sets `status = 'processing'`
+  - Increments `attempts = attempts + 1`
+  - Sets `last_attempt_at = now()`
+  Incrementing `attempts` at claim time guarantees that if a worker crashes mid-processing, the attempt is already counted rather than retrying indefinitely without advancing `attempts`.
+- **Retries, recovery, and failure alerts:**
+  - Webhook processing is limited to `3` total attempts (`1` initial attempt plus `2` retries).
+  - Abandoned `processing` attempts are recovered after a timeout so crashed workers do not leave events stuck indefinitely (scheduling a retry via `next_attempt_at` if `attempts < 3`, or marking permanently `failed` and alerting if `attempts = 3`).
   - Events that exhaust all `3` attempts remain stored with `status = 'failed'` and a sanitized `error_message` (no secrets or sensitive customer data) and trigger a failure alert.
 - **Out-of-order event handling:** Because Stripe does not guarantee delivery order (for example, a cancellation arriving before an activation), the worker does not blindly apply raw event payloads in arrival order. Instead, it retrieves the current authoritative subscription state from Stripe, verifies tenant ownership, coordinates updates affecting the same tenant, and ensures stale subscription IDs cannot override newer subscriptions.
 - **Atomic database updates:** Updating `subscriptions` and marking the `webhook_events` row as `processed` (setting `processed_at`) execute inside a single PostgreSQL transaction (`BEGIN ... COMMIT`, rolling back both changes on failure). This prevents a crash between steps from leaving a tenant upgraded while the event stays unprocessed.
+
+#### Retry Policy
+
+| Processing Attempt | `attempts` Counter | Failure Behavior |
+| ------------------ | ------------------ | ---------------- |
+| Initial attempt | `1` | Mark `status = 'failed'`, store sanitized `error_message`, and schedule retry via `next_attempt_at` |
+| First retry | `2` | Mark `status = 'failed'`, store sanitized `error_message`, and schedule retry via `next_attempt_at` |
+| Second retry | `3` | Mark `status = 'failed'`, store sanitized `error_message`, stop retrying, and trigger a failure alert |
 
 ### 8.7 Error Responses
 
@@ -639,6 +654,7 @@ This API distinguishes payment-related subscription blocks (`402`) from monthly 
 - **`402 Payment Required` (`PAYMENT_REQUIRED`):** Returned on `POST /generate` when the tenant's subscription is `past_due` or `unpaid`. Under our application policy, `past_due` subscriptions are blocked immediately with no grace period until payment succeeds.
 - **`429 Too Many Requests` (`API_QUOTA_EXCEEDED` / `TOKEN_QUOTA_EXCEEDED`):** Returned on `POST /generate` when an active subscription has exhausted its monthly API call or token allowance.
 - **Read access during payment restrictions:** Tenants with `past_due` or `unpaid` subscriptions can still call `GET /usage` to view their current usage, costs, and subscription status.
+- **No independent upgrade Checkout during payment recovery:** Tenants with an existing `past_due` or `unpaid` `Pro` subscription cannot initiate another independent `POST /checkout` upgrade session while that paid subscription remains unresolved (`409 Conflict`, `ALREADY_SUBSCRIBED`).
 
 #### Example — Payment Required (`402 Payment Required`)
 
@@ -723,7 +739,7 @@ All error responses across the API follow a single consistent JSON envelope:
 | `FORBIDDEN` | `403` | `/generate`, `/usage`, `/checkout` | Authenticated caller has no tenant membership or lacks the required role |
 | `NOT_FOUND` | `404` | All | Requested route or resource does not exist |
 | `IDEMPOTENCY_KEY_CONFLICT` | `409` | `/generate`, `/checkout` | `Idempotency-Key` reused with different validated request parameters |
-| `ALREADY_SUBSCRIBED` | `409` | `/checkout` | Tenant already has an active `Pro` subscription |
+| `ALREADY_SUBSCRIBED` | `409` | `/checkout` | Tenant already has an active `Pro` subscription or an unresolved paid subscription (`past_due` or `unpaid`) requiring payment recovery |
 | `CHECKOUT_IN_PROGRESS` | `409` | `/checkout` | Another distinct payable Checkout session is already open for this tenant |
 | `API_QUOTA_EXCEEDED` | `429` | `/generate` | Monthly API call limit would be exceeded |
 | `TOKEN_QUOTA_EXCEEDED` | `429` | `/generate` | Monthly AI token limit would be exceeded |
@@ -751,358 +767,3 @@ Error responses (and persisted `webhook_events.error_message` fields) must never
 - Internal SQL queries, table schemas, or constraint internals.
 - Stack traces or server file paths.
 - Sensitive customer or payment details.
-
-## 7. Stripe Checkout
-
-### 7.1 Endpoint
-
-- **Method & Path:** `POST /checkout`
-- **Authentication:** Required (Supabase Auth JWT access token)
-- **Permitted Roles:** `owner` only (resolved from `tenant_memberships`; `member` callers receive `403 Forbidden`)
-- **Stripe Environment:** Test mode only
-- **Purpose:** Creates a Stripe-hosted Checkout session so a tenant owner can upgrade from the `Free` plan to the `Pro` plan.
-
-Creating a Checkout session does **not** immediately upgrade the tenant's subscription. The local subscription remains unchanged until Stripe confirms the payment and our background worker processes the verified webhook event (eventual consistency).
-
-### 7.2 Required Headers
-
-| Header | Required | Description |
-| ------ | -------- | ----------- |
-| `Authorization` | Yes | `Bearer <supabase-access-token>` used to authenticate the caller and verify `owner` role |
-| `Content-Type` | Yes | Must be `application/json` |
-| `Idempotency-Key` | Yes | Client-generated key identifying a logical Checkout creation request and its retries (nonempty string, maximum 128 characters, no whitespace) |
-
-### 7.3 Request Body
-
-For this capstone, `Pro` is the only supported upgrade target, and `plan` is the only accepted field:
-
-| Field | Type | Required | Allowed Value | Description |
-| ----- | ---- | -------- | ------------- | ----------- |
-| `plan` | String | Yes | `"Pro"` | Target subscription plan to purchase |
-
-#### Example Request
-
-```http
-POST /checkout HTTP/1.1
-Host: localhost:3000
-Authorization: Bearer <supabase-access-token>
-Content-Type: application/json
-Idempotency-Key: checkout-9f4e2a10-6b8c-4d1e-9a3f-1c2b3d4e5f6a
-
-{
-  "plan": "Pro"
-}
-```
-
-### 7.4 Validation and Authorization
-
-- **Authentication & Role:** Caller must provide a valid Supabase access token (`401` if missing/invalid/expired), belong to a tenant, and hold the `owner` role (`403` if no membership or role is `member`).
-- **Plan validation:** `plan` must be `"Pro"`. Missing, non-string, or unsupported plan names return `400 Bad Request`.
-- **Server-controlled pricing and identifiers:** The backend loads the `Pro` plan's `stripe_price_id` from the `plans` table and the tenant's `stripe_customer_id` from the `tenants` table. Client-supplied fields such as `tenantId`, `userId`, `price`, `monthlyPriceCents`, `stripePriceId`, `stripeCustomerId`, `role`, or `subscriptionStatus` are strictly rejected with `400 Bad Request`.
-- **Existing Stripe customer handling:**
-  - If the tenant already has a `stripe_customer_id`, the backend passes it when creating the Stripe Checkout session.
-  - If the tenant does not have a `stripe_customer_id` yet, the backend creates a Stripe customer in a retry-safe manner (or creates one through Stripe Checkout) and persists the returned customer ID on `tenants`.
-  - The session also sets `client_reference_id` to the tenant's ID and configures server-side `success_url` and `cancel_url`.
-- **Subscription state check:** If the tenant already has an active `Pro` subscription, the request is rejected with `409 Conflict` (`ALREADY_SUBSCRIBED`).
-
-### 7.5 Successful Response
-
-- **HTTP Status:** `200 OK`
-
-```json
-{
-  "data": {
-    "checkoutSessionId": "cs_test_a1b2c3d4e5f6g7h8i9j0",
-    "checkoutUrl": "https://checkout.stripe.com/c/pay/cs_test_a1b2c3d4e5f6g7h8i9j0"
-  }
-}
-```
-
-The client opens `checkoutUrl` to complete payment in Stripe test mode. No changes are written to `subscriptions` at this step because the customer may still cancel, close the browser, or enter a declined test card.
-
-### 7.6 Idempotency Behavior
-
-Checkout idempotency prevents network retries or repeated clicks from creating multiple payable Checkout sessions and duplicate subscriptions:
-
-- **Tenant-scoped Stripe request key:** The backend derives an outbound Stripe idempotency key scoped to the tenant and operation from the caller's `Idempotency-Key` and reuses it when retrying the same logical Checkout request.
-- **Identical retry:** Retrying `POST /checkout` with the same `Idempotency-Key` and identical parameters returns the original valid Checkout session (`200 OK`) before treating the request as a separate pending Checkout.
-- **Conflicting reuse:** Reusing an existing `Idempotency-Key` with different request parameters returns `409 Conflict` (`IDEMPOTENCY_KEY_CONFLICT`).
-- **Coordinated session tracking:** While a distinct payable Checkout session is already open for the same tenant, a new request with a different `Idempotency-Key` is rejected with `409 Conflict` (`CHECKOUT_IN_PROGRESS`).
-- **Separate from `usage_events`:** Checkout idempotency keys are never stored in `usage_events` because creating a Checkout session is not billable API usage.
-
-| Operation | Idempotency Identifier | What It Protects Against |
-| --------- | ---------------------- | ------------------------ |
-| Usage metering (`POST /generate`) | `(tenant_id, idempotency_key)` | Duplicate billable usage recording |
-| Checkout creation (`POST /checkout`) | Tenant-scoped Stripe request key | Duplicate Checkout session creation on retries |
-| Webhook processing (`POST /webhooks/stripe`) | `stripe_event_id` | Duplicate webhook event processing |
-
-### 7.7 Error Responses
-
-| Status Code | Error Code | When Returned |
-| ----------- | ---------- | ------------- |
-| `400` | `VALIDATION_ERROR` | Invalid or missing `plan`, missing/invalid `Idempotency-Key`, or unexpected fields (e.g., `price`, `stripePriceId`, `tenantId`) |
-| `401` | `UNAUTHORIZED` | Missing, invalid, or expired Supabase access token |
-| `403` | `FORBIDDEN` | Authenticated user has no tenant membership or is a `member` instead of an `owner` |
-| `409` | `ALREADY_SUBSCRIBED` | Tenant already has an active `Pro` subscription |
-| `409` | `CHECKOUT_IN_PROGRESS` | Another distinct payable Checkout session is already pending for this tenant |
-| `409` | `IDEMPOTENCY_KEY_CONFLICT` | `Idempotency-Key` was already used with conflicting request parameters |
-| `500` | `INTERNAL_SERVER_ERROR` | Unexpected application error |
-| `503` | `SERVICE_UNAVAILABLE` | Stripe API or required backing infrastructure is temporarily unavailable |
-
-#### Example — Already Subscribed (`409 Conflict`)
-
-```json
-{
-  "error": {
-    "code": "ALREADY_SUBSCRIBED",
-    "message": "Your tenant already has an active Pro subscription."
-  }
-}
-```
-
-#### Example — Checkout In Progress (`409 Conflict`)
-
-```json
-{
-  "error": {
-    "code": "CHECKOUT_IN_PROGRESS",
-    "message": "A Checkout session is already in progress for this tenant."
-  }
-}
-```
-
-#### Example — Stripe Unavailable (`503 Service Unavailable`)
-
-```json
-{
-  "error": {
-    "code": "SERVICE_UNAVAILABLE",
-    "message": "Stripe Checkout is temporarily unavailable. Please try again later."
-  }
-}
-```
-
-## 8. Stripe Webhooks
-
-### 8.1 Endpoint
-
-- **Method & Path:** `POST /webhooks/stripe`
-- **Authentication:** Stripe webhook signature (`Stripe-Signature` header)
-- **Supabase JWT:** Not required (Stripe is the caller, not an authenticated tenant user)
-- **Request Format:** Raw JSON payload bytes as delivered by Stripe
-- **Purpose:** Receives Stripe test-mode subscription lifecycle events, verifies authenticity, durably persists supported events for asynchronous background processing, and acknowledges delivery.
-
-### 8.2 Signature Verification
-
-- **Raw request body requirement:** This route must capture the exact raw request body bytes before standard JSON body parsing (`express.json()`) runs. Re-serializing parsed JSON can alter whitespace or key formatting and break Stripe's HMAC signature check.
-- **Verification step:** Using the raw request body, the `Stripe-Signature` header, and the configured webhook signing secret, the backend verifies the event before reading or storing it.
-- **Rejection:** Requests with a missing or invalid `Stripe-Signature` header are rejected immediately with `400 Bad Request` (`INVALID_WEBHOOK_SIGNATURE`) and are not stored in `webhook_events`.
-
-### 8.3 Supported Events
-
-| Stripe Event Type | Application Responsibility |
-| ----------------- | -------------------------- |
-| `checkout.session.completed` | Associate and synchronize a completed Checkout subscription |
-| `customer.subscription.updated` | Synchronize subscription status, renewal, or billing period changes |
-| `customer.subscription.deleted` | Remove ended `Pro` entitlement and restore `Free` access |
-
-- **`checkout.session.completed`:** Identifies the tenant from the trusted Checkout association, retrieves the corresponding Stripe subscription, confirms the Stripe customer belongs to the expected tenant, verifies the subscription contains our configured `Pro` `stripe_price_id`, confirms the subscription state qualifies for `Pro` access (initially scoped to immediate card-based test payments), updates the local subscription, and marks the event processed.
-- **`customer.subscription.updated`:** Synchronizes changes such as renewals, overdue payments (`past_due`), unpaid states (`unpaid`), payment recovery back to `active`, scheduled cancellations, and period updates. An update event does not automatically mean the plan changed.
-- **`customer.subscription.deleted`:** Confirms the event refers to the tenant's current paid subscription (preventing a stale cancellation from downgrading a newer subscription), restores the tenant to `Free` (`active`), and preserves all historical monthly usage.
-- **Unsupported events:** Any other verified Stripe event type is ignored safely and acknowledged with `200 OK` so Stripe does not keep retrying unhandled event types.
-
-### 8.4 Event Persistence and Deduplication
-
-- **Durable storage before acknowledgment:** For supported events, the backend inserts a record into `webhook_events` with `status = 'pending'` **before** returning `200 OK`. If PostgreSQL is unavailable and the event cannot be persisted, the backend returns `503 Service Unavailable` so Stripe retries later instead of silently losing the event.
-- **Deduplication via `stripe_event_id`:** `webhook_events.stripe_event_id` has a `UNIQUE` constraint. If Stripe delivers the same verified event multiple times (whether the existing row is `pending`, `processing`, `processed`, or `failed`), no second database record or duplicate processing job is created, and the endpoint returns `200 OK`.
-
-### 8.5 Successful Acknowledgment
-
-- **HTTP Status:** `200 OK`
-
-```json
-{
-  "received": true
-}
-```
-
-Returned once a supported event is durably stored in `webhook_events`, when a verified duplicate event already exists, or when a verified event type is unsupported and safely ignored.
-
-### 8.6 Background Processing
-
-- **Asynchronous worker:** A background worker claims `pending` events from `webhook_events` and reconciles the tenant's local `subscriptions` record (eventual consistency).
-- **Retries and failure alerts:**
-  - Temporary failures increment `attempts` (up to a maximum of `3` attempts) and schedule a retry via `next_attempt_at`.
-  - Abandoned `processing` attempts are recovered after a timeout so crashed workers do not leave events stuck.
-  - Events that exhaust all `3` attempts remain stored with `status = 'failed'` and a sanitized `error_message` (no secrets or sensitive customer data) and trigger a failure alert.
-- **Out-of-order event handling:** Because Stripe does not guarantee delivery order (for example, a cancellation arriving before an activation), the worker does not blindly apply raw event payloads in arrival order. Instead, it retrieves the current authoritative subscription state from Stripe, verifies tenant ownership, coordinates updates affecting the same tenant, and ensures stale subscription IDs cannot override newer subscriptions.
-- **Atomic database updates:** Updating `subscriptions` and marking the `webhook_events` row as `processed` (setting `processed_at`) execute inside a single PostgreSQL transaction (`BEGIN ... COMMIT`, rolling back both changes on failure). This prevents a crash between steps from leaving a tenant upgraded while the event stays unprocessed.
-
-### 8.7 Error Responses
-
-| Status Code | Error Code | When Returned |
-| ----------- | ---------- | ------------- |
-| `400` | `INVALID_WEBHOOK_SIGNATURE` | Missing or invalid `Stripe-Signature` header or signature verification failure |
-| `500` | `INTERNAL_SERVER_ERROR` | Unexpected server failure |
-| `503` | `SERVICE_UNAVAILABLE` | PostgreSQL is temporarily unavailable and the verified event could not be durably stored |
-
-#### Example — Invalid Signature (`400 Bad Request`)
-
-```json
-{
-  "error": {
-    "code": "INVALID_WEBHOOK_SIGNATURE",
-    "message": "Stripe webhook signature verification failed."
-  }
-}
-```
-
-## 9. Subscription and Quota Policies
-
-### 9.1 Subscription Status Mapping
-
-Local subscription statuses are restricted to `active`, `past_due`, `unpaid`, and `canceled`. Stripe subscription states map to application behavior as follows:
-
-| Stripe Subscription State | Local Plan & Status | New Billable Requests (`POST /generate`) |
-| ------------------------- | ------------------- | ---------------------------------------- |
-| `active` (with recognized `Pro` price) | `Pro`, `active` | Allowed within `Pro` monthly quotas |
-| `past_due` | `Pro`, `past_due` | Blocked with `402 Payment Required` |
-| `unpaid` | `Pro`, `unpaid` | Blocked with `402 Payment Required` |
-| `canceled` | `Free`, `active` | Allowed within `Free` monthly quotas |
-| `incomplete` | Existing eligible plan unchanged (no new `Pro` access) | Governed by existing eligible plan |
-| `incomplete_expired` | Existing eligible plan unchanged (no `Pro` access) | Governed by existing eligible plan |
-
-Trials and paused subscriptions are outside initial scope. Any unexpected Stripe status is handled explicitly without granting paid access.
-
-### 9.2 Upgrade Behavior
-
-- Upgrades from `Free` to `Pro` are asynchronous: `POST /checkout` only creates the Stripe Checkout session, and `Pro` limits (`10,000` API calls and `1,000,000` tokens per UTC calendar month) take effect once the background worker processes the verified webhook event and updates `subscriptions`.
-- Existing usage recorded earlier in the same UTC calendar month is retained and evaluated against the new `Pro` limits.
-
-### 9.3 Downgrade Behavior
-
-- **Ended subscription:** When a `Pro` subscription ends (`customer.subscription.deleted` / `canceled`), the tenant returns to `Free` (`active`) with `1,000` API calls and `100,000` tokens monthly limits.
-- **Preserved history and clamped remaining quota:** Usage events already recorded during the current UTC month are never deleted. If existing usage exceeds the `Free` plan's limits, `remaining` is clamped to `0` (`Math.max(0, limit - used)`) and new `POST /generate` requests are rejected with `429 Too Many Requests` until the next UTC month or a new upgrade.
-- **Scheduled cancellation vs. ended subscription:** If a customer cancels mid-period (for example, canceling on January 10 while paid through January 31) and Stripe keeps the subscription `active` until the end of the billing period, the tenant retains `Pro` access until the subscription actually ends on January 31.
-- **Stale event protection:** A cancellation event is only applied if it matches the tenant's current paid `stripe_sub_id`, preventing an old subscription's cancellation from downgrading a newer active subscription.
-
-### 9.4 Payment Restrictions
-
-This API distinguishes payment-related subscription blocks (`402`) from monthly quota exhaustion (`429`):
-
-- **`402 Payment Required` (`PAYMENT_REQUIRED`):** Returned on `POST /generate` when the tenant's subscription is `past_due` or `unpaid`. Under our application policy, `past_due` subscriptions are blocked immediately with no grace period until payment succeeds.
-- **`429 Too Many Requests` (`API_QUOTA_EXCEEDED` / `TOKEN_QUOTA_EXCEEDED`):** Returned on `POST /generate` when an active subscription has exhausted its monthly API call or token allowance.
-- **Read access during payment restrictions:** Tenants with `past_due` or `unpaid` subscriptions can still call `GET /usage` to view their current usage, costs, and subscription status.
-
-#### Example — Payment Required (`402 Payment Required`)
-
-```json
-{
-  "error": {
-    "code": "PAYMENT_REQUIRED",
-    "message": "Your subscription requires payment before generating new content.",
-    "details": {
-      "subscriptionStatus": "past_due"
-    }
-  }
-}
-```
-
-#### Status Code Decision Matrix
-
-| Scenario | HTTP Status |
-| -------- | ----------- |
-| Active `Free` tenant with remaining quota calling `POST /generate` | `200` |
-| Active `Pro` tenant with remaining quota calling `POST /generate` | `200` |
-| `Free` tenant exceeding API quota on `POST /generate` | `429` |
-| `Pro` tenant exceeding token quota on `POST /generate` | `429` |
-| `Pro` tenant with `past_due` subscription calling `POST /generate` | `402` |
-| `Pro` tenant with `unpaid` subscription calling `POST /generate` | `402` |
-| `Pro` tenant with `past_due` subscription calling `GET /usage` | `200` |
-| Missing, invalid, or expired Supabase access token | `401` |
-| `member` calling `POST /checkout` | `403` |
-| Reused `Idempotency-Key` with different request data | `409` |
-| Invalid Stripe webhook signature on `POST /webhooks/stripe` | `400` |
-
-### 9.5 Quota Enforcement Priority
-
-For `POST /generate`, requests are evaluated in this deterministic logical order:
-
-1. **Authenticate user** — verify Supabase access token (`401 UNAUTHORIZED`).
-2. **Resolve tenant membership and role** — look up `tenant_memberships` (`403 FORBIDDEN`).
-3. **Validate headers and request body** — verify `Idempotency-Key` and token fields (`400 VALIDATION_ERROR`).
-4. **Check existing `Idempotency-Key`** — identical validated request replays stored `200 OK` response; different validated values return `409 IDEMPOTENCY_KEY_CONFLICT`.
-5. **Check subscription eligibility** — if `past_due` or `unpaid`, return `402 PAYMENT_REQUIRED`.
-6. **Check API call quota** — if `currentApiCalls + 1 > monthlyApiLimit`, return `429 API_QUOTA_EXCEEDED`.
-7. **Check token quota** — if `currentTokens + requestedTokens > monthlyTokenLimit`, return `429 TOKEN_QUOTA_EXCEEDED`.
-8. **Record usage event and response** — persist `usage_events` row with `response_body`.
-9. **Return response** — `200 OK`.
-
-Checking idempotency before subscription and quota checks ensures that retrying a previously completed generation safely replays the original `200 OK` response without double-charging, even if the quota has since been exhausted or the subscription later became `past_due`. Checking API quota before token quota guarantees `API_QUOTA_EXCEEDED` is returned deterministically whenever both limits are exceeded at once.
-
-## 10. Standard Error Format
-
-### 10.1 Error Structure
-
-All error responses across the API follow a single consistent JSON envelope:
-
-```json
-{
-  "error": {
-    "code": "VALIDATION_ERROR",
-    "message": "Request validation failed.",
-    "details": {
-      "field": "inputTokens",
-      "reason": "Must be a nonnegative integer."
-    }
-  }
-}
-```
-
-| Field | Type | Required | Purpose |
-| ----- | ---- | -------- | ------- |
-| `error` | Object | Yes | Top-level error container |
-| `error.code` | String | Yes | Stable machine-readable error identifier |
-| `error.message` | String | Yes | Clear human-readable explanation |
-| `error.details` | Object | No | Optional safe metadata (such as failing field, quota counts, or subscription status) |
-
-### 10.2 Error Codes
-
-| Error Code | HTTP Status | Endpoints | Meaning |
-| ---------- | ----------- | --------- | ------- |
-| `VALIDATION_ERROR` | `400` | `/generate`, `/usage`, `/checkout` | Invalid request body, headers, query parameters, or unexpected fields |
-| `INVALID_WEBHOOK_SIGNATURE` | `400` | `/webhooks/stripe` | Missing or invalid Stripe webhook signature |
-| `UNAUTHORIZED` | `401` | `/generate`, `/usage`, `/checkout` | Missing, invalid, or expired Supabase access token |
-| `PAYMENT_REQUIRED` | `402` | `/generate` | Subscription is `past_due` or `unpaid` and requires payment action |
-| `FORBIDDEN` | `403` | `/generate`, `/usage`, `/checkout` | Authenticated caller has no tenant membership or lacks the required role |
-| `NOT_FOUND` | `404` | All | Requested route or resource does not exist |
-| `IDEMPOTENCY_KEY_CONFLICT` | `409` | `/generate`, `/checkout` | `Idempotency-Key` reused with different validated request parameters |
-| `ALREADY_SUBSCRIBED` | `409` | `/checkout` | Tenant already has an active `Pro` subscription |
-| `CHECKOUT_IN_PROGRESS` | `409` | `/checkout` | Another distinct payable Checkout session is already open for this tenant |
-| `API_QUOTA_EXCEEDED` | `429` | `/generate` | Monthly API call limit would be exceeded |
-| `TOKEN_QUOTA_EXCEEDED` | `429` | `/generate` | Monthly AI token limit would be exceeded |
-| `INTERNAL_SERVER_ERROR` | `500` | All | Unexpected server error |
-| `SERVICE_UNAVAILABLE` | `503` | All | Stripe, PostgreSQL, or other required infrastructure is temporarily unavailable |
-
-### 10.3 Sensitive Information Handling
-
-Centralized Express error handling ensures unexpected failures always return a generic, safe error payload:
-
-```json
-{
-  "error": {
-    "code": "INTERNAL_SERVER_ERROR",
-    "message": "An unexpected error occurred."
-  }
-}
-```
-
-Error responses (and persisted `webhook_events.error_message` fields) must never expose:
-
-- Database credentials or connection strings.
-- Stripe API keys or webhook signing secrets.
-- Supabase JWTs or service role keys.
-- Internal SQL queries, table schemas, or constraint internals.
-- Stack traces or server file paths.
-- Sensitive customer or payment details.
-
