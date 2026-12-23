@@ -218,3 +218,55 @@
 **What I changed or corrected**
 
 - Updated `src/config/database.ts` to load `database/certs/prod-ca-2021.crt` by default (with optional `DATABASE_SSL_CA_PATH` override) so verified TLS works cleanly with Supabase's Session pooler.
+
+
+### Session 8 - Authentication, Core Metering, and Monthly Usage Endpoints
+
+**Date:** 2026-12-23
+
+**What I worked on**
+
+- Hardened PostgreSQL SSL URL handling in `src/config/database.ts` to strip all conflicting SSL query parameters (`sslmode`, `sslcert`, `sslkey`, `sslrootcert`, `ssl`), documented `DATABASE_SSL_CA_PATH` in `.env.example`, and committed the database setup milestone.
+- Configured the shared Supabase Auth client in `src/config/supabase.ts`, added Express `req.auth` declaration merging in `src/types/express.d.ts`, and implemented `findMembershipByUserId` in `src/repositories/membership.repository.ts`.
+- Implemented `requireAuth` in `src/middleware/auth.middleware.ts`, `requireRole` in `src/middleware/role.middleware.ts`, `AppError` in `src/utils/app-error.ts`, and centralized error handling in `src/middleware/error.middleware.ts`.
+- Implemented strict Zod request and `Idempotency-Key` validation in `src/schemas/generate.schema.ts` and transactional PostgreSQL repositories in `src/repositories/subscription.repository.ts` and `src/repositories/usage.repository.ts`.
+- Implemented transactional usage metering with `SELECT ... FOR UPDATE` tenant locking in `src/services/meter.service.ts` and monthly usage retrieval (with cost calculation explicitly marked as pending rather than fabricated) in `src/services/usage.service.ts`.
+- Wired `POST /generate` and `GET /usage` controllers and routes with route-scoped `express.json()` so future Stripe webhook routes preserve raw bodies, updated `docs/API.md` to document the pending cost shape, and verified all scenarios with Vitest and Supertest in `tests/auth-and-errors.test.ts` and `tests/metering.test.ts`.
+
+**How AI helped**
+
+- Helped me learn how Supabase Auth verifies JWTs with `supabase.auth.getClaims()` and how to keep transient authentication or database infrastructure failures (`503`) separate from invalid credentials (`401`) and missing tenant memberships (`403`).
+- Helped me learn why capturing a single post-lock PostgreSQL `clock_timestamp()` prevents subtle UTC month-boundary mismatches between quota evaluation and stored `usage_events.created_at` values when requests wait on a row lock.
+- Helped me learn how to structure strict Zod v4 schemas, route-scoped JSON body parsing, and real concurrent PostgreSQL tests that clean up temporary tenants without disturbing seeded demo data.
+
+**What I changed or corrected**
+
+- Clarified that my local agent guidelines live under `.agents/AGENTS.md` (which is intentionally ignored in `.gitignore`), and kept previous build log entries untouched so `BUILDLOG.md` remains strictly append-only.
+- Returned `clock_timestamp()` directly alongside the subscription query after acquiring the tenant lock, which both ensures a single consistent post-lock UTC timestamp and eliminates an extra remote database round-trip per request.
+- Marked `cost` in `GET /usage` as `{ status: "pending", currency: "USD", unit: "microdollars", apiCalls: null, tokens: null, total: null }` until the dedicated pricing service is built so the endpoint never returns fabricated pricing numbers.
+
+
+### Session 9 - Metering Edge-Case Fixes, Live Supabase Auth Verification, and Stripe Preparation
+
+**Date:** 2026-12-23
+
+**What I worked on**
+
+- Extended centralized error handling in `src/middleware/error.middleware.ts` to map body-parser errors (`entity.too.large` to `413 PAYLOAD_TOO_LARGE`, `charset.unsupported` and `encoding.unsupported` to `415 UNSUPPORTED_MEDIA_TYPE`, and `entity.parse.failed` to `400 VALIDATION_ERROR`) and classify `pg-pool` connection timeouts as `503 SERVICE_UNAVAILABLE`.
+- Updated `src/services/meter.service.ts` to compute `requestedTokens` and `canFitAfterReset` before both quota checks and reuse a shared `buildRetryAfterHeaders` helper so `Retry-After` is omitted whenever a single request exceeds the plan's entire monthly token allowance.
+- Updated `docs/API.md` to document `413 PAYLOAD_TOO_LARGE`, `415 UNSUPPORTED_MEDIA_TYPE`, `Retry-After` omission rules, and `GET /usage` ignoring supplied request bodies and `Idempotency-Key` headers while rejecting unexpected query parameters.
+- Added regression tests in `tests/auth-and-errors.test.ts` and `tests/metering.test.ts` covering oversized JSON (`413`), unsupported request charset and content encoding (`415`), simultaneous identical requests creating exactly one usage event, `Retry-After` omission before and after API quota exhaustion, `409` conflicts for identical total tokens with different token categories (`cachedInputTokens` / `reasoningTokens`), and `GET /usage` extra-input handling.
+- Created the three demonstration Supabase Auth users (Alice, Bob, and Charlie), linked them to Company A and Company B in `tenant_memberships`, and verified live `GET /usage` and `POST /generate` calls against `http://localhost:3000` with genuine Supabase access tokens.
+- Updated `EVIDENCE.md` with full verbose test output (29/29 passing) and sanitized live authentication results, and prepared the Stripe test product, `.env` / `.env.example` placeholders, and placeholder files for Phase 3.
+
+**How AI helped**
+
+- Helped me learn how Express `body-parser` categorizes request-body errors (`entity.parse.failed`, `entity.too.large`, `charset.unsupported`, `encoding.unsupported`) and why RFC 7159 treats `utf-*` charsets differently from non-UTF charsets like `iso-8859-1`.
+- Helped me learn why `Retry-After` must check both `monthlyApiLimit >= 1` and `requestedTokens <= monthlyTokenLimit` even when the API call quota check triggers first.
+- Helped me learn why PostgreSQL `JSONB` canonicalizes object key order on readback, so replayed responses should be verified with structural deep equality rather than key-order-sensitive string comparisons.
+
+**What I changed or corrected**
+
+- Updated the unsupported charset regression test from `charset=utf-16` to `charset=iso-8859-1` because `body-parser` permits `utf-*` charsets for JSON per RFC 7159 and fails them during JSON parsing (`400`) rather than charset validation (`415`).
+- Adjusted the concurrent duplicate idempotency test to compare replayed JSON responses structurally (`toEqual`) and run 8 simultaneous requests so it exercises both PostgreSQL `SELECT ... FOR UPDATE` lock contention and pool queuing reliably over remote Supabase latency.
+- Cleaned up a duplicate `DATABASE_SSL_CA_PATH=` block in `.env.example` while preparing the Stripe environment placeholders.

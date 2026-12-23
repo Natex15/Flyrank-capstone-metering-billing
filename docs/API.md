@@ -58,6 +58,8 @@ The `POST /webhooks/stripe` endpoint does not use Supabase access tokens or tena
 | 403 | Forbidden | Authenticated user has no tenant membership or lacks the required role/permissions for the operation (for example, a `member` calling `POST /checkout`) |
 | 404 | Not Found | Unknown resource |
 | 409 | Conflict | Idempotency key reused with different request data |
+| 413 | Payload Too Large | Request body exceeds the allowed size |
+| 415 | Unsupported Media Type | Request uses an unsupported character encoding or content encoding |
 | 429 | Too Many Requests | Monthly API call or token quota exceeded |
 | 500 | Internal Server Error | Unexpected server failure |
 | 503 | Service Unavailable | Required infrastructure temporarily unavailable |
@@ -184,7 +186,7 @@ currentTokens + (inputTokens + outputTokens) <= monthlyTokenLimit
 - **Exact boundary allowed:** Requests whose projected total equals the limit (`projected == limit`) are accepted; requests exceeding the limit (`projected > limit`) are rejected.
 - **All-or-nothing rejection:** Both checks must pass. If either the API call quota or the token quota would be exceeded, the entire request is rejected with `429 Too Many Requests` and **no partial usage is recorded**.
 - **Deterministic error priority:** If a request would exceed both quotas at the same time, the backend evaluates them in a fixed order: (1) check API call quota (`API_QUOTA_EXCEEDED`), then (2) check token quota (`TOKEN_QUOTA_EXCEEDED`), returning the first applicable error.
-- **`Retry-After` header:** `429` responses include a `Retry-After` header (in seconds) indicating how long until the next UTC calendar month quota reset when retrying after reset would succeed.
+- **`Retry-After` header:** `429` responses include a `Retry-After` header (in seconds) indicating how long until the next UTC calendar month quota reset when retrying after reset would succeed (i.e., the request fits within both the plan's monthly API call limit and monthly token limit). When a single request exceeds the plan's entire monthly allowance, `Retry-After` is omitted.
 
 ### 5.8 Error Responses
 
@@ -195,6 +197,8 @@ currentTokens + (inputTokens + outputTokens) <= monthlyTokenLimit
 | `402` | `PAYMENT_REQUIRED` | Tenant subscription status (`past_due` or `unpaid`) requires payment before billable generation (see Section 9.4) |
 | `403` | `FORBIDDEN` | Authenticated user has no `tenant_memberships` record or lacks an allowed role |
 | `409` | `IDEMPOTENCY_KEY_CONFLICT` | `Idempotency-Key` was already used for this tenant with different request token values |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds the allowed size |
+| `415` | `UNSUPPORTED_MEDIA_TYPE` | Request uses an unsupported character encoding or content encoding |
 | `429` | `API_QUOTA_EXCEEDED` | Adding `1` API call would exceed `monthly_api_limit` |
 | `429` | `TOKEN_QUOTA_EXCEEDED` | Adding `inputTokens + outputTokens` would exceed `monthly_token_limit` |
 | `500` | `INTERNAL_SERVER_ERROR` | Unexpected server error |
@@ -278,7 +282,7 @@ Retry-After: 820800
 - **Authentication:** Required (Supabase Auth JWT access token)
 - **Permitted Roles:** `member`, `owner` (resolved from `tenant_memberships`)
 - **Purpose:** Returns the authenticated tenant's current subscription plan and status, current UTC calendar month window, organization-wide API call and token consumption, remaining quotas, and calculated usage costs.
-- Does not accept a request body, `Idempotency-Key`, or client-supplied `tenantId` (any unexpected `tenantId` query parameter is rejected with `400 Bad Request`).
+- `GET /usage` requires no request body or idempotency key. Any supplied request body or idempotency key is ignored. Unexpected query parameters are rejected with HTTP `400`.
 
 ### 6.2 Required Headers
 
@@ -304,6 +308,7 @@ Authorization: Bearer <supabase-access-token>
   - `tokens.used`: Sum of `input_tokens + output_tokens` for the period.
 - **Remaining allowance:** Calculated as `Math.max(0, limit - used)` for both API calls and tokens.
 - **Calculated usage cost:** Expressed as integer `microdollars` in `USD` (avoiding floating-point rounding errors) broken down into `apiCalls`, `tokens`, and `total`. Pricing rates are provisional until established during the cost calculation phase; this figure represents calculated usage cost and is distinct from any flat monthly subscription fee.
+  - **Current implementation status (pending pricing service):** Until the dedicated pricing service is implemented, `GET /usage` does not return fabricated numeric cost amounts. Instead, it marks cost calculation as pending by returning `"cost": { "status": "pending", "currency": "USD", "unit": "microdollars", "apiCalls": null, "tokens": null, "total": null }`.
 - **Post-downgrade behavior:** If a tenant downgrades to a plan with lower limits after accumulating higher usage earlier in the same UTC month (for example, `5,000` API calls used on Pro, then downgraded to Free with a `1,000` limit), historical usage is preserved in full while `remaining` is clamped to `0` rather than returning a negative number:
 
 ```json
@@ -492,6 +497,8 @@ Checkout idempotency prevents network retries or repeated clicks from creating m
 | `409` | `ALREADY_SUBSCRIBED` | Tenant already has an active `Pro` subscription or an unresolved paid subscription (`past_due` or `unpaid`) requiring payment recovery |
 | `409` | `CHECKOUT_IN_PROGRESS` | Another distinct payable Checkout session is already pending for this tenant |
 | `409` | `IDEMPOTENCY_KEY_CONFLICT` | `Idempotency-Key` was already used with conflicting request parameters |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds the allowed size |
+| `415` | `UNSUPPORTED_MEDIA_TYPE` | Request uses an unsupported character encoding or content encoding |
 | `500` | `INTERNAL_SERVER_ERROR` | Unexpected application error |
 | `503` | `SERVICE_UNAVAILABLE` | Stripe API or required backing infrastructure is temporarily unavailable |
 
@@ -741,6 +748,8 @@ All error responses across the API follow a single consistent JSON envelope:
 | `IDEMPOTENCY_KEY_CONFLICT` | `409` | `/generate`, `/checkout` | `Idempotency-Key` reused with different validated request parameters |
 | `ALREADY_SUBSCRIBED` | `409` | `/checkout` | Tenant already has an active `Pro` subscription or an unresolved paid subscription (`past_due` or `unpaid`) requiring payment recovery |
 | `CHECKOUT_IN_PROGRESS` | `409` | `/checkout` | Another distinct payable Checkout session is already open for this tenant |
+| `PAYLOAD_TOO_LARGE` | `413` | `/generate`, `/checkout` | Request body exceeds the allowed size |
+| `UNSUPPORTED_MEDIA_TYPE` | `415` | `/generate`, `/checkout` | Request uses an unsupported character encoding or content encoding |
 | `API_QUOTA_EXCEEDED` | `429` | `/generate` | Monthly API call limit would be exceeded |
 | `TOKEN_QUOTA_EXCEEDED` | `429` | `/generate` | Monthly AI token limit would be exceeded |
 | `INTERNAL_SERVER_ERROR` | `500` | All | Unexpected server error |
