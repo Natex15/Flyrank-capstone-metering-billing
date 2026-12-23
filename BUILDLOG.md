@@ -135,3 +135,30 @@
 **What I changed or corrected**
 
 - Separated the detailed database specification into `docs/DATABASE.md` (updating its heading to Database Design) so `docs/DESIGN.md` serves purely as the high-level system design summary completing Phase 1.
+
+## Phase 2 - Core Billing Logic
+
+### Session 5 - Backend Initialization and Health Endpoint
+
+**Date:** 2026-12-23
+
+**What I worked on**
+
+- Initialized the Node.js TypeScript ESM (`NodeNext`) backend package (`flyrank-capstone-metering-billing`) with Express, `pg`, Zod, `dotenv`, `@supabase/supabase-js`, Stripe, TypeScript, `tsx`, Vitest, and Supertest.
+- Configured `tsconfig.json`, npm scripts (`dev`, `build`, `start`, `typecheck`, `test`, `test:watch`), environment files (`.env`, `.env.example`), and the layered project folder structure under `src/`, `database/`, and `tests/`.
+- Implemented `GET /health` across `src/controllers/health.controller.ts`, `src/routes/health.routes.ts`, `src/app.ts`, and `src/server.ts`.
+- Wrote an automated Supertest + Vitest suite in `tests/health.test.ts` and verified `npm run typecheck`, `npm run build`, live `/health` responses via `npm run dev`, and `npm test`.
+
+**How AI helped**
+
+- Helped plan the TypeScript backend configuration, layered directories, `GET /health` endpoint, and Vitest/Supertest integration test.
+
+**What I learned**
+
+- Separating `src/app.ts` (Express app creation and route registration) from `src/server.ts` (environment loading and `app.listen()`) lets Supertest import and test the Express app directly without binding a network port.
+- Using TypeScript with `"module": "NodeNext"` and `"type": "module"` requires `.js` extensions in relative ESM imports inside `.ts` source files so compiled output resolves properly in Node.js.
+- Holding off on global `express.json()` middleware until Stripe webhook routing is wired prevents accidental body parsing before raw-body signature verification.
+
+**What I changed or corrected**
+
+- Configured `package.json` directly with `"name": "flyrank-capstone-metering-billing"` since the workspace folder name contains `&`, which `npm init -y` rejects as an invalid package name.
