@@ -41,7 +41,7 @@ export const pool = new Pool({
   connectionString: buildConnectionString(env.DATABASE_URL),
   max: 5,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
+  connectionTimeoutMillis: 20000,
   ssl: buildSslConfig(),
 });
 

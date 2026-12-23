@@ -44,6 +44,8 @@ The `POST /webhooks/stripe` endpoint does not use Supabase access tokens or tena
 | POST | `/generate` | Supabase access token | `member`, `owner` | Simulate a billable AI generation and record usage |
 | GET | `/usage` | Supabase access token | `member`, `owner` | Retrieve current monthly usage and calculated costs |
 | POST | `/checkout` | Supabase access token | `owner` | Create a Stripe Checkout session |
+| GET | `/checkout/success` | Public | None | Browser-friendly Checkout completion acknowledgment (does not update subscriptions) |
+| GET | `/checkout/cancel` | Public | None | Browser-friendly Checkout cancellation acknowledgment (does not update subscriptions) |
 | POST | `/webhooks/stripe` | Stripe signature | None (Stripe) | Receive Stripe subscription events |
 
 ## 4. HTTP Status Codes
@@ -471,6 +473,10 @@ Idempotency-Key: checkout-9f4e2a10-6b8c-4d1e-9a3f-1c2b3d4e5f6a
 
 The client opens `checkoutUrl` to complete payment in Stripe test mode. No changes are written to `subscriptions` at this step because the customer may still cancel, close the browser, or enter a declined test card.
 
+#### Return Routes (`GET /checkout/success` and `GET /checkout/cancel`)
+
+Stripe redirects the browser to `CHECKOUT_SUCCESS_URL` (`GET /checkout/success`) or `CHECKOUT_CANCEL_URL` (`GET /checkout/cancel`). Both endpoints return a simple HTML or JSON acknowledgment (`200 OK`) and **never modify subscription state**—subscription activation is performed solely by the verified Stripe webhook flow.
+
 ### 7.6 Idempotency Behavior
 
 Checkout idempotency prevents network retries or repeated clicks from creating multiple payable Checkout sessions and duplicate subscriptions:
@@ -478,7 +484,8 @@ Checkout idempotency prevents network retries or repeated clicks from creating m
 - **Tenant-scoped Stripe request key:** The backend derives an outbound Stripe idempotency key scoped to the tenant and operation from the caller's `Idempotency-Key` and reuses it when retrying the same logical Checkout request.
 - **Identical retry:** Retrying `POST /checkout` with the same `Idempotency-Key` and identical parameters returns the original valid Checkout session (`200 OK`) before treating the request as a separate pending Checkout.
 - **Conflicting reuse:** Reusing an existing `Idempotency-Key` with different request parameters returns `409 Conflict` (`IDEMPOTENCY_KEY_CONFLICT`).
-- **Coordinated session tracking:** While a distinct payable Checkout session is already open for the same tenant, a new request with a different `Idempotency-Key` is rejected with `409 Conflict` (`CHECKOUT_IN_PROGRESS`).
+- **Coordinated session tracking:** While a distinct payable Checkout session is already open or being initialized for the same tenant, a new request with a different `Idempotency-Key` is rejected with `409 Conflict` (`CHECKOUT_IN_PROGRESS`).
+- **Pending subscription activation (`awaiting_activation`):** After payment completes on Stripe, there is a brief eventual-consistency window before the webhook worker synchronizes the tenant's local `subscriptions` record to `Pro`. During this window, the Checkout record transitions to `awaiting_activation` rather than `completed`, keeping the tenant's active Checkout guard engaged so both same-key retries and new `Idempotency-Key` requests receive `409 Conflict` (`CHECKOUT_IN_PROGRESS`) without creating a second payable Stripe Checkout session. Once the webhook worker synchronizes the subscription and marks the Checkout `completed` in the same transaction, subsequent requests are handled by the `ALREADY_SUBSCRIBED` guard.
 - **Separate from `usage_events`:** Checkout idempotency keys are never stored in `usage_events` because creating a Checkout session is not billable API usage.
 
 | Operation | Idempotency Identifier | What It Protects Against |
@@ -495,7 +502,7 @@ Checkout idempotency prevents network retries or repeated clicks from creating m
 | `401` | `UNAUTHORIZED` | Missing, invalid, or expired Supabase access token |
 | `403` | `FORBIDDEN` | Authenticated user has no tenant membership or is a `member` instead of an `owner` |
 | `409` | `ALREADY_SUBSCRIBED` | Tenant already has an active `Pro` subscription or an unresolved paid subscription (`past_due` or `unpaid`) requiring payment recovery |
-| `409` | `CHECKOUT_IN_PROGRESS` | Another distinct payable Checkout session is already pending for this tenant |
+| `409` | `CHECKOUT_IN_PROGRESS` | Another Checkout session is already open or initializing for this tenant, payment has completed and subscription activation is pending (`awaiting_activation`), or Checkout state changed concurrently during processing |
 | `409` | `IDEMPOTENCY_KEY_CONFLICT` | `Idempotency-Key` was already used with conflicting request parameters |
 | `413` | `PAYLOAD_TOO_LARGE` | Request body exceeds the allowed size |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | Request uses an unsupported character encoding or content encoding |
@@ -520,6 +527,19 @@ Checkout idempotency prevents network retries or repeated clicks from creating m
   "error": {
     "code": "CHECKOUT_IN_PROGRESS",
     "message": "A Checkout session is already in progress for this tenant."
+  }
+}
+```
+
+#### Example — Subscription Activation Pending (`409 Conflict`)
+
+Returned when Stripe reports that Checkout payment completed while local subscription synchronization via webhook is still pending:
+
+```json
+{
+  "error": {
+    "code": "CHECKOUT_IN_PROGRESS",
+    "message": "Payment was completed and subscription activation is pending."
   }
 }
 ```
@@ -747,7 +767,7 @@ All error responses across the API follow a single consistent JSON envelope:
 | `NOT_FOUND` | `404` | All | Requested route or resource does not exist |
 | `IDEMPOTENCY_KEY_CONFLICT` | `409` | `/generate`, `/checkout` | `Idempotency-Key` reused with different validated request parameters |
 | `ALREADY_SUBSCRIBED` | `409` | `/checkout` | Tenant already has an active `Pro` subscription or an unresolved paid subscription (`past_due` or `unpaid`) requiring payment recovery |
-| `CHECKOUT_IN_PROGRESS` | `409` | `/checkout` | Another distinct payable Checkout session is already open for this tenant |
+| `CHECKOUT_IN_PROGRESS` | `409` | `/checkout` | Another Checkout session is open/initializing for this tenant, payment completed and subscription activation is pending, or Checkout state changed during processing |
 | `PAYLOAD_TOO_LARGE` | `413` | `/generate`, `/checkout` | Request body exceeds the allowed size |
 | `UNSUPPORTED_MEDIA_TYPE` | `415` | `/generate`, `/checkout` | Request uses an unsupported character encoding or content encoding |
 | `API_QUOTA_EXCEEDED` | `429` | `/generate` | Monthly API call limit would be exceeded |

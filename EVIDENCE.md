@@ -25,7 +25,7 @@ Invalid environment configuration:
 - `npm run typecheck` — Passed (0 errors)
 - `npm run build` — Passed (0 errors)
 - Separate script and test typecheck (`tsc --ignoreConfig --noEmit ... tests/*.ts scripts/*.ts`) — Passed (0 errors)
-- `npm test -- --reporter=verbose` — Passed (3/3 test files, 29/29 tests passed: `tests/health.test.ts` 1/1, `tests/auth-and-errors.test.ts` 10/10, `tests/metering.test.ts` 18/18)
+- `npm test -- --reporter=verbose` — Passed (4/4 test files, 55/55 tests passed: `tests/health.test.ts` 1/1, `tests/auth-and-errors.test.ts` 10/10, `tests/metering.test.ts` 18/18, `tests/checkout.test.ts` 26/26)
 - `git diff --check` — Passed (no whitespace or formatting issues)
 
 ## Database Connection, Migrations, and Seed Data
@@ -210,3 +210,99 @@ Verified the full production authentication path against a running local Express
    - **Bob (`Company A`, `member`)**: `200 OK` — `apiCalls: { used: 1, limit: 1000, remaining: 999 }`, `tokens: { used: 150, limit: 100000, remaining: 99850 }` (confirms shared `Company A` usage)
    - **Charlie (`Company B`, `owner`)**: `200 OK` — `apiCalls: { used: 0, limit: 1000, remaining: 1000 }`, `tokens: { used: 0, limit: 100000, remaining: 100000 }` (confirms strict `Company B` tenant isolation)
 4. Removed the temporary verification usage event and re-checked Alice's `GET /usage` (`200 OK`, `apiCalls.used: 0`, `tokens.used: 0`) so demonstration tenants remain clean.
+
+## Stripe Checkout Integration
+
+### Stripe Environment Validation Redaction Check
+
+Verified `src/config/env.ts` rejects live-mode Stripe keys, malformed price identifiers, and invalid return URLs without exposing raw values:
+
+```text
+Invalid environment configuration:
+- STRIPE_SECRET_KEY: STRIPE_SECRET_KEY must be a Stripe test-mode secret key starting with sk_test_
+- STRIPE_PRO_PRICE_ID: STRIPE_PRO_PRICE_ID must be a Stripe price ID starting with price_
+- CHECKOUT_SUCCESS_URL: CHECKOUT_SUCCESS_URL must be a valid HTTP or HTTPS URL
+- CHECKOUT_CANCEL_URL: CHECKOUT_CANCEL_URL must be a valid HTTP or HTTPS URL
+```
+
+### Checkout Sessions Migration and Stripe Price Sync
+
+Applied `008_create_checkout_sessions.sql` and `009_protect_checkout_activation.sql` and verified idempotency:
+
+```text
+$ npm run db:migrate
+Applied 008_create_checkout_sessions.sql
+
+1 migration applied.
+
+$ npm run db:migrate
+0 migrations applied.
+
+$ npm run db:migrate
+Applied 009_protect_checkout_activation.sql
+
+1 migration applied.
+
+$ npm run db:migrate
+0 migrations applied.
+```
+
+Verified `checkout_sessions` schema protections in PostgreSQL:
+
+- Row Level Security enabled (`rowsecurity = true`) and privileges revoked from `anon` and `authenticated`.
+- Constraints verified: `chk_checkout_sessions_status` (`creating`, `open`, `awaiting_activation`, `completed`, `expired`, `failed`), `chk_checkout_sessions_open_details`, `chk_checkout_sessions_claim_pair` (paired `processing_claim_id` and `processing_claimed_until`), and `uq_checkout_sessions_tenant_idempotency_key`.
+- Indexes verified: `checkout_sessions_pkey`, `checkout_sessions_stripe_session_id_key`, `uq_checkout_sessions_tenant_idempotency_key`, `uq_checkout_sessions_active_tenant` (partial unique index on `tenant_id` where `status IN ('creating', 'open', 'awaiting_activation')`), and `idx_checkout_sessions_plan_id`.
+- Trigger verified: `trg_checkout_sessions_updated_at`.
+
+Synchronized the verified Stripe test-mode `Pro` price ($10.00/month USD recurring, active, `livemode: false`) into the `plans` table:
+
+```text
+$ npm run db:stripe-price
+Updated Pro plan (<redacted-plan-id>) with verified Stripe test price <redacted-price-id>.
+```
+
+### Checkout Automated Verification Suite
+
+Executed `npm run typecheck`, `npm run build`, separate script/test typecheck, and `npm test -- --reporter=verbose` with mocked Stripe SDK calls against PostgreSQL:
+
+```text
+ ✓ tests/checkout.test.ts > POST /checkout authentication, authorization, and validation > rejects missing authentication with 401
+ ✓ tests/checkout.test.ts > POST /checkout authentication, authorization, and validation > rejects member requesting Checkout with 403 without calling Stripe
+ ✓ tests/checkout.test.ts > POST /checkout authentication, authorization, and validation > rejects invalid plan values with 400
+ ✓ tests/checkout.test.ts > POST /checkout authentication, authorization, and validation > rejects client-supplied price, Stripe identifiers, tenantId, and query parameters with 400
+ ✓ tests/checkout.test.ts > POST /checkout authentication, authorization, and validation > rejects missing, empty, whitespace, and overly long Idempotency-Key with 400
+ ✓ tests/checkout.test.ts > POST /checkout subscription guards > rejects existing active Pro subscription with 409
+ ✓ tests/checkout.test.ts > POST /checkout subscription guards > rejects existing unpaid Pro subscription with 409
+ ✓ tests/checkout.test.ts > POST /checkout subscription guards > rejects existing past-due Pro subscription with 409
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > allows owner to create a Checkout session while keeping subscription on Free
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > reuses existing tenant stripe_customer_id without creating a new Stripe customer
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > replays the exact same Checkout session on identical retry without calling Stripe again
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > rejects a different Idempotency-Key while another Checkout session is outstanding with 409
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > creates strictly one reservation under simultaneous Checkout requests with different keys
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > creates strictly one reservation and returns the same session for simultaneous identical requests
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > returns 503 when Stripe is temporarily unavailable, preserves the reservation, and recovers on retry with the same Stripe idempotency key
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > releases a confirmed expired Checkout session so a new Idempotency-Key can succeed
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > recovers abandoned creating reservations safely with and without existing Stripe customers
+ ✓ tests/checkout.test.ts > POST /checkout session creation, idempotency, concurrency, and recovery > marks definitive Stripe rejections as failed so the tenant reservation is released
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > moves Checkout into awaiting_activation when Stripe reports complete while subscription remains Free, and blocks new keys and retries
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > reconciles stale awaiting_activation attempts safely: preserves paid/active subscriptions and releases definitively canceled ones
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > blocks original-key retry while abandoned recovery holds the PostgreSQL claim (at most one payable session)
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > blocks abandoned recovery while original-key retry holds the PostgreSQL claim
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > reconciles a late Stripe session onto the reservation when a creation claim expires before recovery finishes
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > never returns an unpersisted session when the reservation becomes failed while Stripe creation is executing
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > preserves the reservation and prevents duplicate creation when Stripe reconciliation cannot establish the original outcome
+ ✓ tests/checkout.test.ts > GET /checkout/success and GET /checkout/cancel > returns friendly JSON and HTML acknowledgments without changing subscriptions
+
+ Test Files  4 passed (4)
+      Tests  55 passed (55)
+```
+
+### Live Stripe Test-Mode Checkout Verification (Sanitized)
+
+Verified end-to-end Stripe test-mode Checkout session creation using an isolated temporary `Free`-plan tenant against the live Stripe Test API and PostgreSQL:
+
+- Created Stripe test-mode Checkout session (`cs_test_<redacted>`) hosted on `https://checkout.stripe.com`.
+- Retrying with the same `Idempotency-Key` returned the exact same `checkoutSessionId` and `checkoutUrl`.
+- Confirmed via `stripe.checkout.sessions.retrieve(...)`: `livemode: false`, `mode: "subscription"`, `status: "open"`, `currency: "usd"`, `amount_total: 1000`, `client_reference_id` and `metadata.tenantId` matched the tenant UUID.
+- Confirmed `checkout_sessions` persisted `status = 'open'` with `stripe_session_id`, `checkout_url`, and `expires_at`, while `subscriptions` remained on `Free` (`status = 'active'`, `stripe_sub_id = NULL`).
+- Expired the temporary Stripe Checkout session, deleted the temporary Stripe test customer, and removed the temporary database rows so demonstration tenants remain clean.

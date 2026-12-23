@@ -14,12 +14,13 @@ AI-powered SaaS products require an accurate, tenant-isolated system to meter AP
 
 ## 3. Data Model
 
-The relational schema separates tenant identity, membership authorization, plan definitions, active subscriptions, billable usage history, and durable webhook ingestion across six PostgreSQL tables:
+The relational schema separates tenant identity, membership authorization, plan definitions, active subscriptions, Checkout session reservations, billable usage history, and durable webhook ingestion across seven PostgreSQL tables:
 
 - **`tenants`** — Organization records and optional `stripe_customer_id`.
 - **`tenant_memberships`** — Maps each Supabase `auth.users` ID (unique) to one tenant with an application role (`owner` or `member`).
 - **`plans`** — Reusable plan definitions (`Free`, `Pro`), monthly quotas, integer `monthly_price_cents`, and `stripe_price_id` for paid tiers.
 - **`subscriptions`** — One-to-one tenant subscription state (`active`, `past_due`, `unpaid`, `canceled`), `stripe_sub_id`, and billing period bounds.
+- **`checkout_sessions`** — Tracks tenant Checkout reservations (`creating`, `open`, `awaiting_activation`, `completed`, `expired`, `failed`) with composite `(tenant_id, idempotency_key)` uniqueness, PostgreSQL processing-claim leases (`processing_claim_id`, `processing_claimed_until`) for cross-instance recovery coordination, and a partial unique index preventing multiple outstanding or pending-activation Checkouts per tenant.
 - **`usage_events`** — Immutable billable records storing `api_calls`, token breakdowns (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`), `idempotency_key`, and original `response_body`.
 - **`webhook_events`** — Durable queue of verified Stripe events keyed by unique `stripe_event_id`, with `status`, `attempts` (max 3), `last_attempt_at`, `next_attempt_at`, and `processed_at`.
 

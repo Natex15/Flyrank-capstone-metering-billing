@@ -270,3 +270,55 @@
 - Updated the unsupported charset regression test from `charset=utf-16` to `charset=iso-8859-1` because `body-parser` permits `utf-*` charsets for JSON per RFC 7159 and fails them during JSON parsing (`400`) rather than charset validation (`415`).
 - Adjusted the concurrent duplicate idempotency test to compare replayed JSON responses structurally (`toEqual`) and run 8 simultaneous requests so it exercises both PostgreSQL `SELECT ... FOR UPDATE` lock contention and pool queuing reliably over remote Supabase latency.
 - Cleaned up a duplicate `DATABASE_SSL_CA_PATH=` block in `.env.example` while preparing the Stripe environment placeholders.
+
+
+## Phase 3 - Stripe Integration
+
+### Session 10 - Stripe Checkout Integration
+
+**Date:** 2026-12-24
+
+**What I worked on**
+
+- Extended Zod environment validation in `src/config/env.ts` to require test-mode Stripe credentials (`STRIPE_SECRET_KEY` starting with `sk_test_`, `STRIPE_PRO_PRICE_ID` starting with `price_`) and valid HTTP/HTTPS `CHECKOUT_SUCCESS_URL` and `CHECKOUT_CANCEL_URL` values, and initialized the shared Stripe client in `src/config/stripe.ts`.
+- Created `scripts/configure-stripe-price.ts` (wired as `npm run db:stripe-price`) to retrieve and validate the Stripe test-mode Pro price (`livemode: false`, active, USD, monthly recurring, `1000` cents) and update the `Pro` row in `plans`.
+- Created and applied `database/migrations/008_create_checkout_sessions.sql` with `(tenant_id, idempotency_key)` uniqueness, the partial unique index `uq_checkout_sessions_active_tenant` (`WHERE status IN ('creating', 'open')`), status/open-details `CHECK` constraints, `ON DELETE RESTRICT` foreign keys, `trg_checkout_sessions_updated_at`, and RLS/privilege restrictions, then updated `docs/DATABASE.md`, `docs/DESIGN.md`, and `docs/API.md`.
+- Implemented strict Zod request validation in `src/schemas/checkout.schema.ts`, transactional and persistence queries in `src/repositories/checkout.repository.ts`, concurrency-safe Checkout reservation and failure/expiration recovery logic in `src/services/checkout.service.ts`, and `POST /checkout`, `GET /checkout/success`, and `GET /checkout/cancel` in `src/controllers/checkout.controller.ts`, `src/routes/checkout.routes.ts`, and `src/app.ts`.
+- Added 19 automated Checkout tests in `tests/checkout.test.ts` (bringing the suite to 48 passing tests across 4 files), configured sequential test file execution and remote-DB timeouts in `vitest.config.ts`, verified a live Stripe test-mode Checkout session end-to-end, and recorded sanitized verification outputs in `EVIDENCE.md`.
+
+**How AI helped**
+
+- Helped me learn how a database reservation pattern (`creating` -> `open`) keeps Stripe network requests completely outside PostgreSQL transactions while preventing concurrent duplicate Checkout sessions via a partial unique index and `SELECT ... FOR UPDATE`.
+- Helped me learn why uncertain network/timeout errors from Stripe must preserve the `creating` reservation so retries reuse the same persisted UUID as the Stripe idempotency key (`checkout:<uuid>`), whereas definitive 4xx rejections can mark the reservation `failed` and stale `creating` or locally expired `open` rows can be safely reconciled against Stripe before releasing the tenant lock.
+- Helped me learn how `pg` handles sequential vs. overlapping queries on a single checked-out `PoolClient` (and why overlapping calls trigger a `pg@9` deprecation warning) as well as how to keep test setup fast over remote PostgreSQL using batched multi-row inserts.
+
+**What I changed or corrected**
+
+- Batched tenant and subscription inserts in `tests/checkout.test.ts`'s `beforeAll` hook into single multi-row `INSERT` statements and configured `fileParallelism: false` in `vitest.config.ts` so remote Supabase latency does not cause hook timeouts or pooler contention between test files.
+- Removed overlapping `Promise.all` calls on a single `PoolClient` in `src/services/checkout.service.ts` after spotting `pg`'s deprecation warning, returning to clean sequential `await` calls inside the transaction and increasing `connectionTimeoutMillis` to `20000` in `src/config/database.ts`.
+
+
+
+### Session 11 - Checkout Activation Protection and Recovery Coordination
+
+**Date:** 2026-12-24
+
+**What I worked on**
+
+- Fixed two high-priority concurrency and recovery bugs discovered during the Stripe Checkout implementation review: duplicate Checkout creation during the pre-webhook activation window and competing abandoned-reservation recovery vs. original-key retries.
+- Created and applied `database/migrations/009_protect_checkout_activation.sql` to add the intermediate `awaiting_activation` status to `chk_checkout_sessions_status`, expand `uq_checkout_sessions_active_tenant` to cover `('creating', 'open', 'awaiting_activation')`, and add paired PostgreSQL processing lease columns (`processing_claim_id`, `processing_claimed_until`) with `chk_checkout_sessions_claim_pair`.
+- Updated `src/repositories/checkout.repository.ts` to include `awaiting_activation` in `findActiveCheckout`, add `markCheckoutAwaitingActivation` and `markCheckoutActivationFailed`, allow `markCheckoutCompleted` to finalize `awaiting_activation` rows for the upcoming webhook worker, and add atomic PostgreSQL claim operations (`claimCheckoutForProcessing`, `renewCheckoutClaim`, `releaseCheckoutClaim`, `reconcileLostClaimCreationToOpen`, `markUnclaimedCreatingCheckoutFailed`) with claim-gated updates on `completeCheckoutCreation`, `markCheckoutFailed`, and `markCheckoutExpired`.
+- Updated `src/services/checkout.service.ts` so Stripe `complete` sessions transition to `awaiting_activation` and return `409 CHECKOUT_IN_PROGRESS` (`"Payment was completed and subscription activation is pending."`), ensured `awaiting_activation` never falls through into abandoned-`creating` recovery, added safe stale activation reconciliation against Stripe, coordinated creation/retries/recovery through PostgreSQL claim leases, refused to release uncertain `creating` reservations solely because `sessions.list` returned no match (including paginated lists and Stripe's idempotency retention window), and guaranteed that persistence failures never fall through to return an unpersisted Checkout URL.
+- Added comprehensive regression tests in `tests/checkout.test.ts` covering `awaiting_activation`, blocked retries, stale activation reconciliation, recovery vs. original-key retry races, lost-claim reconciliation, mid-creation reservation failure, and inconclusive Stripe reconciliation, and updated `docs/DATABASE.md`, `docs/DESIGN.md`, `docs/API.md`, and `EVIDENCE.md`.
+
+**How AI helped**
+
+- Helped me learn why marking a Checkout session `completed` as soon as Stripe reports payment completion opens a race window before webhook synchronization, and how an intermediate `awaiting_activation` state inside the partial unique index closes that gap until the webhook worker updates `subscriptions` atomically.
+- Helped me learn how PostgreSQL lease tokens (`processing_claim_id` and `processing_claimed_until`) coordinate Checkout creation, original-key retries, and stale recovery safely across multiple backend instances instead of relying only on an in-memory map.
+- Helped me learn why absence from `stripe.checkout.sessions.list` (especially with pagination or Stripe's idempotency retention window) does not prove the original creation failed, and why persistence failures must never fall through to return an unpersisted Stripe Checkout URL.
+
+**What I changed or corrected**
+
+- Replaced direct `markCheckoutCompleted` calls in `src/services/checkout.service.ts` with `markCheckoutAwaitingActivation` so only the webhook worker marks a Checkout session `completed` alongside the local `subscriptions` update.
+- Updated `reconcileAbandonedCreatingCheckout` to paginate `stripe.checkout.sessions.list` (`limit: 100`) and preserve uncertain `creating` reservations when no match is found, only releasing reservations on definitive creation failures, confirmed pre-customer abandonment, or confirmed expiration.
+- Replaced the fallthrough return in `executeStripeCheckoutCreation` with strict persistence verification that only returns an existing `open` row matching the exact `stripe_session_id` (and reconciles lost-claim `creating` rows before rejecting with `409 CHECKOUT_IN_PROGRESS`).

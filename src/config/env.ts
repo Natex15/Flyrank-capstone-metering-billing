@@ -35,6 +35,39 @@ const httpsUrlSchema = z
     }
   }, "SUPABASE_URL must be a valid HTTPS URL");
 
+const createHttpUrlSchema = (variableName: string) =>
+  z
+    .string()
+    .trim()
+    .min(1, `${variableName} is required`)
+    .refine((value) => {
+      try {
+        const parsed = new URL(value);
+        return (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          Boolean(parsed.hostname)
+        );
+      } catch {
+        return false;
+      }
+    }, `${variableName} must be a valid HTTP or HTTPS URL`);
+
+const stripeSecretKeySchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => value.startsWith("sk_test_") && value.length > "sk_test_".length,
+    "STRIPE_SECRET_KEY must be a Stripe test-mode secret key starting with sk_test_",
+  );
+
+const stripeProPriceIdSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => value.startsWith("price_") && value.length > "price_".length,
+    "STRIPE_PRO_PRICE_ID must be a Stripe price ID starting with price_",
+  );
+
 const envSchema = z.object({
   PORT: portSchema,
   NODE_ENV: z
@@ -50,6 +83,10 @@ const envSchema = z.object({
     (value) => (value === "" ? undefined : value),
     z.string().trim().min(1).optional(),
   ),
+  STRIPE_SECRET_KEY: stripeSecretKeySchema,
+  STRIPE_PRO_PRICE_ID: stripeProPriceIdSchema,
+  CHECKOUT_SUCCESS_URL: createHttpUrlSchema("CHECKOUT_SUCCESS_URL"),
+  CHECKOUT_CANCEL_URL: createHttpUrlSchema("CHECKOUT_CANCEL_URL"),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

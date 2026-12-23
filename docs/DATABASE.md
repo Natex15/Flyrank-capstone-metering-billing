@@ -140,6 +140,37 @@ Businesses that offer AI-powered products or services need a reliable way to tra
 | ---- | ---- | ---------- | ----------- |
 | chk_tenant_memberships_role | CHECK | `role IN ('owner', 'member')` | Role must be either `owner` or `member` |
 
+### 2.7 Checkout Sessions
+
+| Column | Data Type | Constraints | Description |
+| ------ | --------- | ----------- | ----------- |
+| id | UUID | PRIMARY KEY, DEFAULT gen_random_uuid() | Unique Checkout attempt identifier (used as stable Stripe request key) |
+| tenant_id | UUID | NOT NULL, REFERENCES tenants(id) ON DELETE RESTRICT | Tenant foreign key |
+| idempotency_key | TEXT | NOT NULL | Client-provided idempotency key for Checkout creation |
+| plan_id | UUID | NOT NULL, REFERENCES plans(id) ON DELETE RESTRICT | Target plan foreign key (`Pro`) |
+| stripe_session_id | TEXT | UNIQUE, NULLABLE | Stripe Checkout session identifier once created |
+| checkout_url | TEXT | NULLABLE | Hosted Stripe Checkout URL once created |
+| status | TEXT | NOT NULL, DEFAULT 'creating' | Checkout lifecycle status (`creating`, `open`, `awaiting_activation`, `completed`, `expired`, `failed`) |
+| expires_at | TIMESTAMPTZ | NULLABLE | Stripe Checkout session expiration timestamp |
+| processing_claim_id | UUID | NULLABLE | Lease token identifying the request/worker currently executing an outbound Stripe operation or reconciliation on this reservation |
+| processing_claimed_until | TIMESTAMPTZ | NULLABLE | Lease expiration timestamp for `processing_claim_id` (enables crash-safe takeover if a worker dies mid-operation) |
+| created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Creation timestamp |
+| updated_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Last modification timestamp (maintained by `trg_checkout_sessions_updated_at`) |
+
+**Table-level constraints**
+
+| Name | Type | Expression | Description |
+| ---- | ---- | ---------- | ----------- |
+| uq_checkout_sessions_tenant_idempotency_key | UNIQUE | `(tenant_id, idempotency_key)` | Scopes Checkout idempotency keys per tenant and prevents duplicate reservations for the same key |
+| chk_checkout_sessions_status | CHECK | `status IN ('creating', 'open', 'awaiting_activation', 'completed', 'expired', 'failed')` | Status must be one of the allowed Checkout lifecycle states |
+| chk_checkout_sessions_open_details | CHECK | `status <> 'open' OR (stripe_session_id IS NOT NULL AND checkout_url IS NOT NULL AND expires_at IS NOT NULL)` | Open Checkout sessions must persist Stripe session ID, Checkout URL, and expiration timestamp |
+| chk_checkout_sessions_claim_pair | CHECK | `(processing_claim_id IS NULL AND processing_claimed_until IS NULL) OR (processing_claim_id IS NOT NULL AND processing_claimed_until IS NOT NULL)` | Processing lease token and lease expiration timestamp must either both be set or both be `NULL` |
+
+**Checkout Lifecycle and PostgreSQL Recovery Coordination**
+- **Activation window protection (`awaiting_activation`):** When Stripe reports a Checkout session is `complete` before the webhook worker has updated `subscriptions`, the session transitions to `awaiting_activation` (not `completed`). Because `awaiting_activation` remains inside `uq_checkout_sessions_active_tenant`, additional Checkout creation is blocked until the webhook worker atomically upgrades `subscriptions` and marks the Checkout session `completed` in the same transaction. Stale `awaiting_activation` rows are only released (to `failed` or `expired`) if authoritative Stripe checks confirm the session expired or its resulting subscription was `canceled` or `incomplete_expired`.
+- **PostgreSQL claim leases (`processing_claim_id`, `processing_claimed_until`):** Both initial Checkout creation, original-key retries, and stale reservation recovery atomically acquire a time-bounded lease inside a tenant-locked (`SELECT ... FOR UPDATE`) transaction before calling Stripe, and clear or release that lease once the operation finishes. Competing original-key retries and recovery attempts respect active leases across multiple backend instances.
+- **Claim-gated persistence and safe recovery:** State transitions from `creating` require matching `processing_claim_id`, preventing unpersisted Checkout URLs from ever being returned if a reservation changes state mid-request. If an operation loses an expired lease after creating a Stripe session while the row is still `creating`, it reconciles that session onto the reservation as `open` before rejecting the caller so no replacement can be created. Uncertain `creating` reservations are preserved rather than marked `failed` when Stripe session listing finds no match, and are only released after a definitive Stripe rejection, confirmed pre-session abandonment (no `stripe_customer_id`), or confirmed expiration.
+
 ## 3. Database Indexes
 
 | Index Name | Table | Columns | Purpose |
@@ -149,8 +180,10 @@ Businesses that offer AI-powered products or services need a reliable way to tra
 | idx_webhook_events_tenant_id | webhook_events | (tenant_id) | Fast lookup of webhook events for a specific tenant and `ON DELETE RESTRICT` checks on `tenants` |
 | idx_webhook_events_retry_queue | webhook_events | (status, next_attempt_at) `WHERE status IN ('pending', 'failed') AND attempts < 3` | Efficiently selects pending events and scheduled retries that have remaining attempts |
 | idx_tenant_memberships_tenant_id | tenant_memberships | (tenant_id) | Fast lookup of all members belonging to a tenant and `ON DELETE RESTRICT` checks on `tenants` |
+| uq_checkout_sessions_active_tenant | checkout_sessions | (tenant_id) `WHERE status IN ('creating', 'open', 'awaiting_activation')` | Partial unique index ensuring at most one outstanding or pending-activation Checkout session per tenant at any time |
+| idx_checkout_sessions_plan_id | checkout_sessions | (plan_id) | Fast lookup of Checkout sessions by plan and `ON DELETE RESTRICT` checks on `plans` |
 
-> Note: PostgreSQL automatically creates unique B-tree indexes for `UNIQUE` constraints, so no separate manual indexes are needed for `subscriptions(tenant_id)`, `webhook_events(stripe_event_id)`, `usage_events(tenant_id, idempotency_key)`, or `tenant_memberships(user_id)`.
+> Note: PostgreSQL automatically creates unique B-tree indexes for `UNIQUE` constraints, so no separate manual indexes are needed for `subscriptions(tenant_id)`, `webhook_events(stripe_event_id)`, `usage_events(tenant_id, idempotency_key)`, `tenant_memberships(user_id)`, `checkout_sessions(tenant_id, idempotency_key)`, or `checkout_sessions(stripe_session_id)`.
 
 ## 4. Entity Relationship Diagram
 
@@ -162,6 +195,8 @@ erDiagram
     plans ||--o{ subscriptions : "assigned to"
     tenants ||--o{ usage_events : "generates"
     tenants |o--o{ webhook_events : "receives"
+    tenants ||--o{ checkout_sessions : "initiates"
+    plans ||--o{ checkout_sessions : "selected for"
 
     auth_users {
         uuid id PK "Supabase-managed auth.users"
@@ -232,5 +267,20 @@ erDiagram
         timestamptz last_attempt_at "nullable"
         timestamptz next_attempt_at "nullable"
         timestamptz created_at "NOT NULL, default now()"
+    }
+
+    checkout_sessions {
+        uuid id PK "default gen_random_uuid()"
+        uuid tenant_id FK "NOT NULL, composite unique with idempotency_key"
+        text idempotency_key "NOT NULL, composite unique with tenant_id"
+        uuid plan_id FK "NOT NULL, ON DELETE RESTRICT"
+        text stripe_session_id UK "nullable"
+        text checkout_url "nullable"
+        text status "NOT NULL, creating|open|awaiting_activation|completed|expired|failed"
+        timestamptz expires_at "nullable"
+        uuid processing_claim_id "nullable, paired with processing_claimed_until"
+        timestamptz processing_claimed_until "nullable, lease expiration"
+        timestamptz created_at "NOT NULL, default now()"
+        timestamptz updated_at "NOT NULL, default now()"
     }
 ```
