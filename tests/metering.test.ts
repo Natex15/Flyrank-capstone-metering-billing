@@ -550,7 +550,7 @@ describe("Request validation", () => {
 });
 
 describe("Monthly usage, metering, idempotency, and tenant isolation", { timeout: 30_000 }, () => {
-  it("returns 200 with zero usage and pending cost for a tenant with no usage events", async () => {
+  it("returns 200 with zero usage and calculated zero cost for a tenant with no usage events", async () => {
     const response = await request(app)
       .get("/usage")
       .set("Authorization", "Bearer token-alpha-owner");
@@ -563,12 +563,12 @@ describe("Monthly usage, metering, idempotency, and tenant isolation", { timeout
       tokens: { used: 0, limit: 100000, remaining: 100000 },
     });
     expect(response.body.data.cost).toEqual({
-      status: "pending",
+      status: "calculated",
       currency: "USD",
       unit: "microdollars",
-      apiCalls: null,
-      tokens: null,
-      total: null,
+      apiCalls: 0,
+      tokens: 0,
+      total: 0,
     });
     expect(Date.parse(response.body.data.period.start)).toBeLessThan(
       Date.parse(response.body.data.period.end),
@@ -659,20 +659,38 @@ describe("Monthly usage, metering, idempotency, and tenant isolation", { timeout
       tokens: { used: 750, limit: 100000, remaining: 99250 },
     });
 
-    // Verify GET /usage reflects exact isolated totals per tenant
+    // Verify GET /usage reflects exact isolated totals and calculated costs per tenant
+    // Tenant Alpha: 2 calls (2,000) + 1,350 fresh * 2 (2,700) + 650 cached * 1 (650) + 1,000 output * 8 (8,000) = 13,350
     const alphaUsage = await request(app)
       .get("/usage")
       .set("Authorization", "Bearer token-alpha-member");
     expect(alphaUsage.status).toBe(200);
     expect(alphaUsage.body.data.usage.apiCalls.used).toBe(2);
     expect(alphaUsage.body.data.usage.tokens.used).toBe(3000);
+    expect(alphaUsage.body.data.cost).toEqual({
+      status: "calculated",
+      currency: "USD",
+      unit: "microdollars",
+      apiCalls: 2000,
+      tokens: 11350,
+      total: 13350,
+    });
 
+    // Tenant Beta: 1 call (1,000) + 500 fresh * 2 (1,000) + 0 cached * 1 (0) + 250 output * 8 (2,000) = 4,000
     const betaUsage = await request(app)
       .get("/usage")
       .set("Authorization", "Bearer token-beta-owner");
     expect(betaUsage.status).toBe(200);
     expect(betaUsage.body.data.usage.apiCalls.used).toBe(1);
     expect(betaUsage.body.data.usage.tokens.used).toBe(750);
+    expect(betaUsage.body.data.cost).toEqual({
+      status: "calculated",
+      currency: "USD",
+      unit: "microdollars",
+      apiCalls: 1000,
+      tokens: 3000,
+      total: 4000,
+    });
   });
 
   it("ignores supplied Idempotency-Key and request body on GET /usage", async () => {
@@ -891,6 +909,15 @@ describe("Quota boundaries, payment restrictions, downgrade behavior, and concur
       used: 1200,
       limit: 500,
       remaining: 0,
+    });
+    // Historical usage: 2 calls (2,000) + 800 fresh * 2 (1,600) + 100 cached * 1 (100) + 300 output * 8 (2,400) = 6,100
+    expect(usageRes.body.data.cost).toEqual({
+      status: "calculated",
+      currency: "USD",
+      unit: "microdollars",
+      apiCalls: 2000,
+      tokens: 4100,
+      total: 6100,
     });
 
     // When both API calls and tokens exceed limits, API_QUOTA_EXCEEDED is returned deterministically first

@@ -1,6 +1,7 @@
 import { pool } from "../config/database.js";
 import { findSubscriptionByTenantId } from "../repositories/subscription.repository.js";
 import { getMonthlyUsage } from "../repositories/usage.repository.js";
+import { calculateUsageCost } from "./pricing.service.js";
 import type { UsageResponseBody } from "../types/usage.types.js";
 import { AppError } from "../utils/app-error.js";
 import { getUtcMonthPeriod } from "../utils/utc-period.js";
@@ -25,6 +26,7 @@ export async function getTenantMonthlyUsage(
     period.start,
     period.end,
   );
+  const cost = calculateUsageCost(monthlyUsage);
 
   return {
     data: {
@@ -52,15 +54,7 @@ export async function getTenantMonthlyUsage(
           ),
         },
       },
-      // Cost calculation is pending implementation of the dedicated pricing service.
-      cost: {
-        status: "pending",
-        currency: "USD",
-        unit: "microdollars",
-        apiCalls: null,
-        tokens: null,
-        total: null,
-      },
+      cost,
     },
   };
 }

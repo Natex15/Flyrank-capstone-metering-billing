@@ -309,8 +309,30 @@ Authorization: Bearer <supabase-access-token>
   - `apiCalls.used`: Sum of `api_calls` for the period.
   - `tokens.used`: Sum of `input_tokens + output_tokens` for the period.
 - **Remaining allowance:** Calculated as `Math.max(0, limit - used)` for both API calls and tokens.
-- **Calculated usage cost:** Expressed as integer `microdollars` in `USD` (avoiding floating-point rounding errors) broken down into `apiCalls`, `tokens`, and `total`. Pricing rates are provisional until established during the cost calculation phase; this figure represents calculated usage cost and is distinct from any flat monthly subscription fee.
-  - **Current implementation status (pending pricing service):** Until the dedicated pricing service is implemented, `GET /usage` does not return fabricated numeric cost amounts. Instead, it marks cost calculation as pending by returning `"cost": { "status": "pending", "currency": "USD", "unit": "microdollars", "apiCalls": null, "tokens": null, "total": null }`.
+- **Calculated usage cost:** Expressed as integer `microdollars` in `USD` (`$1 USD = 1,000,000 microdollars`) to avoid floating-point arithmetic errors, broken down into `apiCalls`, `tokens`, and `total` with `status: "calculated"`. This figure represents calculated usage cost for the current UTC calendar month and is distinct from any flat monthly subscription fee.
+  - **Pinned simulated pricing rates (`version: "1.0.0"`):**
+
+    | Category | USD Rate | Integer Microdollars per Unit |
+    | -------- | -------: | ----------------------------: |
+    | API call | `$0.001` per call | `1,000` |
+    | Fresh input tokens | `$2` per 1,000,000 tokens | `2` |
+    | Cached input tokens | `$1` per 1,000,000 tokens | `1` |
+    | Output tokens (including reasoning) | `$8` per 1,000,000 tokens | `8` |
+
+  - **Pricing formulas:**
+
+    ```text
+    freshInput = inputTokens - cachedInputTokens
+    apiCost = apiCalls × 1000
+    freshInputCost = freshInput × 2
+    cachedInputCost = cachedInputTokens × 1
+    outputCost = outputTokens × 8
+    tokenCost = freshInputCost + cachedInputCost + outputCost
+    totalCost = apiCost + tokenCost
+    ```
+
+  - **Reasoning token rule:** `reasoningTokens` are already included within `outputTokens` and are **not** billed a second time.
+  - **Safe integer validation:** All inputs and calculated monetary totals are computed in exact integer arithmetic and validated to remain nonnegative JavaScript safe integers (`0 <= value <= Number.MAX_SAFE_INTEGER`).
 - **Post-downgrade behavior:** If a tenant downgrades to a plan with lower limits after accumulating higher usage earlier in the same UTC month (for example, `5,000` API calls used on Pro, then downgraded to Free with a `1,000` limit), historical usage is preserved in full while `remaining` is clamped to `0` rather than returning a negative number:
 
 ```json
@@ -327,7 +349,16 @@ Authorization: Bearer <supabase-access-token>
 
 - **HTTP Status:** `200 OK`
 
-#### Example — Tenant With Recorded Usage (Illustrative Cost Amounts)
+#### Example — Tenant With Recorded Usage
+
+For a Free-plan tenant with `100` API calls, `2,500` input tokens (`700` cached, `1,800` fresh), and `1,200` output tokens (`400` reasoning, already included in `outputTokens`), the calculated monthly cost is:
+
+- `apiCalls`: `100 × 1,000 = 100,000` microdollars
+- `freshInput`: `(2,500 - 700) × 2 = 3,600` microdollars
+- `cachedInput`: `700 × 1 = 700` microdollars
+- `output`: `1,200 × 8 = 9,600` microdollars
+- `tokens`: `3,600 + 700 + 9,600 = 13,900` microdollars
+- `total`: `100,000 + 13,900 = 113,900` microdollars (`$0.1139`)
 
 ```json
 {
@@ -335,27 +366,28 @@ Authorization: Bearer <supabase-access-token>
     "plan": "Free",
     "subscriptionStatus": "active",
     "period": {
-      "start": "2026-12-01T00:00:00Z",
-      "end": "2027-01-01T00:00:00Z"
+      "start": "2026-12-01T00:00:00.000Z",
+      "end": "2027-01-01T00:00:00.000Z"
     },
     "usage": {
       "apiCalls": {
-        "used": 146,
+        "used": 100,
         "limit": 1000,
-        "remaining": 854
+        "remaining": 900
       },
       "tokens": {
-        "used": 35150,
+        "used": 3700,
         "limit": 100000,
-        "remaining": 64850
+        "remaining": 96300
       }
     },
     "cost": {
+      "status": "calculated",
       "currency": "USD",
       "unit": "microdollars",
-      "apiCalls": 14600,
-      "tokens": 82000,
-      "total": 96600
+      "apiCalls": 100000,
+      "tokens": 13900,
+      "total": 113900
     }
   }
 }
@@ -369,8 +401,8 @@ Authorization: Bearer <supabase-access-token>
     "plan": "Free",
     "subscriptionStatus": "active",
     "period": {
-      "start": "2026-12-01T00:00:00Z",
-      "end": "2027-01-01T00:00:00Z"
+      "start": "2026-12-01T00:00:00.000Z",
+      "end": "2027-01-01T00:00:00.000Z"
     },
     "usage": {
       "apiCalls": {
@@ -385,6 +417,7 @@ Authorization: Bearer <supabase-access-token>
       }
     },
     "cost": {
+      "status": "calculated",
       "currency": "USD",
       "unit": "microdollars",
       "apiCalls": 0,

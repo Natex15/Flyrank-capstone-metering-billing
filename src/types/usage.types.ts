@@ -1,3 +1,5 @@
+import type { PricingConfig } from "../config/pricing.js";
+
 export type SubscriptionStatus = "active" | "past_due" | "unpaid" | "canceled";
 
 export interface TenantSubscription {
@@ -30,13 +32,21 @@ export interface GenerateResponseBody {
   data: GenerateResponseData;
 }
 
-export interface PendingCostSummary {
-  status: "pending";
-  currency: "USD";
-  unit: "microdollars";
-  apiCalls: null;
-  tokens: null;
-  total: null;
+export interface CalculatedCostSummary {
+  status: "calculated";
+  currency: PricingConfig["currency"];
+  unit: PricingConfig["unit"];
+  apiCalls: number;
+  tokens: number;
+  total: number;
+}
+
+export interface UsageCostInput {
+  apiCalls: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
 }
 
 export interface UsageResponseData {
@@ -50,7 +60,7 @@ export interface UsageResponseData {
     apiCalls: QuotaMetric;
     tokens: QuotaMetric;
   };
-  cost: PendingCostSummary;
+  cost: CalculatedCostSummary;
 }
 
 export interface UsageResponseBody {
@@ -68,6 +78,10 @@ export interface ExistingUsageEvent {
 export interface MonthlyUsageTotals {
   apiCalls: number;
   tokens: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
 }
 
 export interface InsertUsageEventParams {

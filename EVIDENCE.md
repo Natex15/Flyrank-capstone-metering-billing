@@ -25,7 +25,7 @@ Invalid environment configuration:
 - `npm run typecheck` — Passed (0 errors)
 - `npm run build` — Passed (0 errors)
 - Separate script and test typecheck (`tsc --ignoreConfig --noEmit ... tests/*.ts scripts/*.ts`) — Passed (0 errors)
-- `npm test -- --reporter=verbose` — Passed (5/5 test files, 77/77 tests passed: `tests/health.test.ts` 1/1, `tests/auth-and-errors.test.ts` 10/10, `tests/metering.test.ts` 18/18, `tests/checkout.test.ts` 27/27, `tests/webhook.test.ts` 21/21)
+- `npm test -- --reporter=verbose` — Passed (6/6 test files, 99/99 tests passed: `tests/health.test.ts` 1/1, `tests/auth-and-errors.test.ts` 10/10, `tests/metering.test.ts` 18/18, `tests/checkout.test.ts` 27/27, `tests/webhook.test.ts` 27/27, `tests/pricing.test.ts` 16/16)
 - `git diff --check` — Passed (no whitespace or formatting issues)
 
 ## Database Connection, Migrations, and Seed Data
@@ -390,3 +390,134 @@ Verified end-to-end webhook ingestion, signature validation, background worker s
 5. **Live duplicate delivery protection:** Re-delivering the same signed `stripe_event_id` (`evt_<redacted>`) to `POST http://localhost:3000/webhooks/stripe` returned `200 OK` (`{"received":true}`) while leaving strictly `1` row in `webhook_events` (`attempts: 1`, `status: "processed"`).
 6. **Live downgrade synchronization:** Canceling the temporary Stripe test subscription triggered `customer.subscription.deleted` (`evt_<redacted>`) forwarded by Stripe CLI (`200 OK`), which the background worker processed (`attempts: 1`, `status: "processed"`), restoring the tenant to `Free` (`apiCalls.limit: 1000`, `tokens.limit: 100000`).
 7. **Cleanup:** Deleted the temporary Stripe test customer and removed the temporary database records, verifying `Company A` and `Company B` remained cleanly on `Free` (`active`) with `0` leftover `webhook_events` or `checkout_sessions` rows.
+
+## Usage Cost Calculation and Pricing Verification
+
+### Pinned Pricing Rates
+
+Verified `src/config/pricing.ts` (`PRICING_CONFIG`, `version: "1.0.0"`, `currency: "USD"`, `unit: "microdollars"`, `$1 USD = 1,000,000 microdollars`):
+
+| Category | Simulated USD Rate | Integer Microdollars per Unit |
+| --- | ---: | ---: |
+| API call | `$0.001` per call | `1,000` |
+| Fresh input tokens | `$2` per 1,000,000 tokens | `2` |
+| Cached input tokens | `$1` per 1,000,000 tokens | `1` |
+| Output tokens (including reasoning) | `$8` per 1,000,000 tokens | `8` |
+
+### Pricing Unit and Integration Tests
+
+Executed `npm run typecheck`, `npm run build`, separate test/script typecheck, and Vitest against `src/services/pricing.service.ts`, `getMonthlyUsage()`, and `GET /usage` over PostgreSQL (`tests/pricing.test.ts` 16/16 passed; existing 83/83 tests across the other 5 files continue to pass with `tests/metering.test.ts` updated to verify calculated costs):
+
+```text
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > pins currency, unit, version, and integer microdollar rates
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > returns zero cost for zero usage
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > charges fresh input only at the full input rate (2 microdollars/token)
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > charges fully cached input at the discounted cached rate (1 microdollar/token)
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > applies separate rates to mixed fresh and cached input tokens
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > charges reasoning tokens exactly once as part of output tokens
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > matches the worked example calculation exactly (113,900 microdollars / $0.1139)
+ ✓ tests/pricing.test.ts > Pricing configuration and pure calculateUsageCost() > rejects unsafe integer calculations and invalid token relationships safely
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > returns calculated zero cost for a tenant with zero usage
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > returns 113,900 microdollars for the worked example aggregated from PostgreSQL
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > accurately prices fresh input, cached input, mixed input, and reasoning tokens across generations
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > keeps cost unchanged on duplicate retries and rejected generation requests (400, 409, 429, 402)
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > calculates completely independent costs for different tenants
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > excludes previous month's and next-month boundary usage from current UTC month costs
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > adds no additional usage or cost across repeated GET /usage calls
+ ✓ tests/pricing.test.ts > GET /usage pricing integration > handles unsafe integer cost overflow safely on GET /usage without leaking internal errors
+
+ Test Files  1 passed (1)
+      Tests  16 passed (16)
+```
+
+### Hand-Calculated Totals vs. Actual API Responses
+
+Verified compiled `GET /usage` HTTP responses against live PostgreSQL rows using an isolated temporary `Free`-plan tenant (cleaned up after verification, leaving `Company A` and `Company B` with `0` usage events):
+
+#### Comparison Summary
+
+| Scenario | Quantities | Hand-Calculated Breakdown (microdollars) | Hand-Calculated Total | Actual `GET /usage` `cost` Response | Match |
+| --- | --- | --- | ---: | --- | --- |
+| Zero usage | `0` calls, `0` tokens | `apiCalls: 0`, `tokens: 0` | `0` (`$0.0000`) | `apiCalls: 0`, `tokens: 0`, `total: 0` | Exact |
+| Worked example | `100` calls, `2,500` input (`700` cached / `1,800` fresh), `1,200` output (`400` reasoning) | `apiCalls`: `100 × 1,000 = 100,000`; `fresh`: `1,800 × 2 = 3,600`; `cached`: `700 × 1 = 700`; `output`: `1,200 × 8 = 9,600` (reasoning not double-billed); `tokens`: `13,900` | `113,900` (`$0.1139`) | `apiCalls: 100000`, `tokens: 13900`, `total: 113900` | Exact |
+| Worked example + 1 `POST /generate` + identical retry | `+1` call, `+1,800` input (`+600` cached / `+1,200` fresh), `+950` output (`+250` reasoning); retry replayed without recounting | `apiCalls`: `101 × 1,000 = 101,000`; `deltaTokens`: `1,200 × 2 (2,400) + 600 × 1 (600) + 950 × 8 (7,600) = 10,600`; `tokens`: `13,900 + 10,600 = 24,500` | `125,500` (`$0.1255`) | `apiCalls: 101000`, `tokens: 24500`, `total: 125500` | Exact |
+
+#### Actual Compiled HTTP Responses (Sanitized)
+
+1. **Zero usage (`GET /usage` -> `200 OK`):**
+   ```json
+   {
+     "data": {
+       "plan": "Free",
+       "subscriptionStatus": "active",
+       "period": {
+         "start": "2026-12-01T00:00:00.000Z",
+         "end": "2027-01-01T00:00:00.000Z"
+       },
+       "usage": {
+         "apiCalls": { "used": 0, "limit": 1000, "remaining": 1000 },
+         "tokens": { "used": 0, "limit": 100000, "remaining": 100000 }
+       },
+       "cost": {
+         "status": "calculated",
+         "currency": "USD",
+         "unit": "microdollars",
+         "apiCalls": 0,
+         "tokens": 0,
+         "total": 0
+       }
+     }
+   }
+   ```
+
+2. **Worked example (`100` calls, `2,500` input / `700` cached, `1,200` output / `400` reasoning -> `200 OK`):**
+   ```json
+   {
+     "data": {
+       "plan": "Free",
+       "subscriptionStatus": "active",
+       "period": {
+         "start": "2026-12-01T00:00:00.000Z",
+         "end": "2027-01-01T00:00:00.000Z"
+       },
+       "usage": {
+         "apiCalls": { "used": 100, "limit": 1000, "remaining": 900 },
+         "tokens": { "used": 3700, "limit": 100000, "remaining": 96300 }
+       },
+       "cost": {
+         "status": "calculated",
+         "currency": "USD",
+         "unit": "microdollars",
+         "apiCalls": 100000,
+         "tokens": 13900,
+         "total": 113900
+       }
+     }
+   }
+   ```
+
+3. **After live `POST /generate` (`1,800` input / `600` cached / `950` output / `250` reasoning) plus identical retry (`GET /usage` -> `200 OK`):**
+   ```json
+   {
+     "data": {
+       "plan": "Free",
+       "subscriptionStatus": "active",
+       "period": {
+         "start": "2026-12-01T00:00:00.000Z",
+         "end": "2027-01-01T00:00:00.000Z"
+       },
+       "usage": {
+         "apiCalls": { "used": 101, "limit": 1000, "remaining": 899 },
+         "tokens": { "used": 6450, "limit": 100000, "remaining": 93550 }
+       },
+       "cost": {
+         "status": "calculated",
+         "currency": "USD",
+         "unit": "microdollars",
+         "apiCalls": 101000,
+         "tokens": 24500,
+         "total": 125500
+       }
+     }
+   }
+   ```

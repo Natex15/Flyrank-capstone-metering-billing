@@ -88,7 +88,16 @@ COMMIT;
 
 If any check or write fails, the transaction rolls back so no partial usage is recorded and no idempotency key is consumed.
 
-## 7. Plan Limits
+## 7. Pricing Service and Integer Arithmetic
+
+Monthly usage costs are computed on demand from the tenant's current UTC calendar month `usage_events` totals using a dedicated, pure domain pricing module:
+
+- **Pinned pricing configuration (`src/config/pricing.ts`):** Defines `PRICING_CONFIG` with `as const`, pinning `version` (`"1.0.0"`), `currency` (`"USD"`), `unit` (`"microdollars"`), `microdollarsPerUsd` (`1,000,000`), and integer unit rates: `1,000` microdollars per API call (`$0.001`), `2` microdollars per fresh input token (`$2 / 1M`), `1` microdollar per cached input token (`$1 / 1M`), and `8` microdollars per output token (`$8 / 1M`, including reasoning tokens).
+- **Single-query monthly aggregation (`src/repositories/usage.repository.ts`):** `getMonthlyUsage()` aggregates `api_calls`, total `tokens` (`input_tokens + output_tokens`), `input_tokens`, `cached_input_tokens`, `output_tokens`, and `reasoning_tokens` in one tenant-scoped PostgreSQL `COALESCE(SUM(...::bigint), 0)` query bounded by `[period.start, period.end)` UTC, validating every aggregated total as a nonnegative safe integer.
+- **Pure calculation (`src/services/pricing.service.ts`):** `calculateUsageCost()` has no database, HTTP, or Stripe dependencies. It derives `freshInput = inputTokens - cachedInputTokens`, applies discounted cached-input rates separately from fresh input, and bills `outputTokens` once without double-counting `reasoningTokens` (which are already a subset of `outputTokens`).
+- **Exact integer arithmetic and overflow protection:** All monetary values are represented in integer microdollars rather than floating-point USD decimals to eliminate binary floating-point rounding drift. `calculateUsageCost()` validates every input quantity, subset invariant (`cachedInputTokens <= inputTokens`, `reasoningTokens <= outputTokens`), and rate, evaluates every intermediate and final product/sum with exact `BigInt` arithmetic, and rejects any result exceeding JavaScript's safe integer range (`0 <= value <= Number.MAX_SAFE_INTEGER`) with a `RangeError` (surfaced safely as a generic `500 INTERNAL_SERVER_ERROR` without leaking internals).
+
+## 8. Plan Limits
 
 | Plan | API calls/month | Tokens/month | Proposed subscription price |
 |---|---:|---:|---:|
@@ -97,7 +106,7 @@ If any check or write fails, the transaction rolls back so no partial usage is r
 
 Quotas are enforced independently over the current UTC calendar month `[period.start, period.end)`. Historical usage is preserved across upgrades and downgrades, with remaining allowance clamped at `0`.
 
-## 8. Non-Goals
+## 9. Non-Goals
 
 The following capabilities are outside the scope of this capstone:
 

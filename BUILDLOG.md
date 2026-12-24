@@ -413,3 +413,36 @@
 - Moved tenant resolution and `preTxSub` (`sync_version`) reads ahead of `stripe.subscriptions.retrieve` in both `handleCheckoutSessionCompleted()` and `handleSubscriptionLifecycleEvent()` (with a fallback discovery fetch in lifecycle handling that still re-reads `sync_version` before the authoritative reconciliation fetch).
 - Replaced the silent pass-through branch for unsupported Stripe statuses in `src/services/webhook.service.ts` with `restrictLinkedSubscriptionToUnpaid` whenever `currentSub.stripeSubId === stripeSub.id`, while keeping `incrementSubscriptionSyncVersion` as a guaranteed commit step across all branches.
 - Updated `docs/DATABASE.md`, `docs/DESIGN.md`, and `docs/API.md` to document `subscriptions.sync_version`, the optimistic concurrency retry flow, and the unsupported subscription state policy.
+
+
+## Phase 4 - Pricing Calculations
+
+### Session 14 - Usage Cost Calculation and Pricing Service
+
+**Date:** 2026-12-24
+
+**What I worked on**
+
+- Created pinned simulated usage pricing constants in `src/config/pricing.ts` using `as const` with `version` (`"1.0.0"`), `currency` (`"USD"`), `unit` (`"microdollars"`), `microdollarsPerUsd` (`1_000_000`), and integer unit rates (`1,000` per API call, `2` per fresh input token, `1` per cached input token, and `8` per output token including reasoning).
+- Extended `MonthlyUsageTotals` in `src/types/usage.types.ts` and `getMonthlyUsage()` in `src/repositories/usage.repository.ts` to aggregate `input_tokens`, `cached_input_tokens`, `output_tokens`, and `reasoning_tokens` alongside `api_calls` and total `tokens` using PostgreSQL `COALESCE(SUM(...::bigint), 0)` while keeping existing tenant isolation, UTC monthly boundaries, safe-integer validation, and quota enforcement unchanged.
+- Created the pure pricing service `src/services/pricing.service.ts` implementing `calculateUsageCost()` with zero database, HTTP, or Stripe dependencies, exact `BigInt` intermediate arithmetic, single-billing of `outputTokens` (without double-counting `reasoningTokens`), and strict nonnegative safe-integer bounds validation.
+- Replaced the pending cost placeholder with `CalculatedCostSummary` (`status: "calculated"`) in `src/types/usage.types.ts` and wired `calculateUsageCost(monthlyUsage)` into `getTenantMonthlyUsage()` in `src/services/usage.service.ts`.
+- Added 16 automated unit and PostgreSQL/Express integration tests in `tests/pricing.test.ts` covering zero usage, fresh input, fully cached input, mixed input, reasoning tokens charged once, the 113,900 microdollar worked example, duplicate retries, rejected requests (`400`, `409`, `429`, `402`), tenant isolation, previous-month and next-month boundary exclusion, repeated `GET /usage` calls, and unsafe integer overflow handling, and updated `tests/metering.test.ts` to assert calculated costs.
+- Verified hand-calculated totals against live compiled HTTP `GET /usage` responses over PostgreSQL and updated `docs/API.md`, `docs/DESIGN.md`, `README.md`, and `EVIDENCE.md`.
+
+**How AI helped**
+
+- Helped me learn why representing usage costs in integer microdollars (`$1 = 1,000,000 microdollars`) and evaluating intermediate products and sums with `BigInt` before validating `Number.MAX_SAFE_INTEGER` prevents both binary floating-point rounding errors and silent integer overflow.
+- Helped me learn why `getMonthlyUsage()` should aggregate all token categories in a single tenant-scoped SQL query with `COALESCE(SUM(...::bigint), 0)` so quota totals and cost breakdowns always come from one consistent database snapshot and never overflow 32-bit or 64-bit SQL integer sums.
+- Helped me learn why PostgreSQL requires an explicit type cast (`$1::uuid`) when the same bound parameter is reused across `UNION ALL` branches in SQL queries.
+
+**What I learned**
+
+- I learned that because `cachedInputTokens` is a subset of `inputTokens` and `reasoningTokens` is a subset of `outputTokens`, subtracting `inputTokens - cachedInputTokens` yields fresh input tokens cleanly and `outputTokens` already covers reasoning tokens, so adding `reasoningTokens` again would double-charge customers.
+- I learned that pricing linearity means aggregating monthly `SUM(input_tokens)`, `SUM(cached_input_tokens)`, and `SUM(output_tokens)` across `usage_events` produces the exact same integer microdollar cost as pricing each event individually and summing afterward, with zero rounding discrepancy.
+- I learned how keeping `calculateUsageCost()` as a pure function with zero database, HTTP, or Stripe imports makes unit testing edge cases like safe-integer overflow trivial while letting `errorMiddleware` surface unexpected overflow failures safely as a generic `500` without leaking internal details.
+
+**What I changed or corrected**
+
+- Updated `tests/pricing.test.ts`'s `beforeAll` seed query for previous-month and next-month boundary events to explicitly cast `$1::uuid` in each `UNION ALL` branch after PostgreSQL rejected the untyped parameter as `text` for UUID column `tenant_id`.
+- Replaced the temporary `PendingCostSummary` (`status: "pending"`, `null` values) in `src/types/usage.types.ts`, `src/services/usage.service.ts`, `tests/metering.test.ts`, and `docs/API.md` with `CalculatedCostSummary` (`status: "calculated"` and exact integer microdollar fields) now that the pricing service is implemented.

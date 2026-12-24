@@ -24,6 +24,10 @@ interface ExistingUsageEventRow {
 interface MonthlyUsageRow {
   api_calls: string | number;
   tokens: string | number;
+  input_tokens: string | number;
+  cached_input_tokens: string | number;
+  output_tokens: string | number;
+  reasoning_tokens: string | number;
 }
 
 function parseNonNegativeSafeInteger(
@@ -94,11 +98,15 @@ export async function getMonthlyUsage(
 ): Promise<MonthlyUsageTotals> {
   const result = await client.query<MonthlyUsageRow>(
     `SELECT
-        COALESCE(SUM(api_calls), 0) AS api_calls,
+        COALESCE(SUM(api_calls::bigint), 0) AS api_calls,
         COALESCE(
             SUM(input_tokens::bigint + output_tokens),
             0
-        ) AS tokens
+        ) AS tokens,
+        COALESCE(SUM(input_tokens::bigint), 0) AS input_tokens,
+        COALESCE(SUM(cached_input_tokens::bigint), 0) AS cached_input_tokens,
+        COALESCE(SUM(output_tokens::bigint), 0) AS output_tokens,
+        COALESCE(SUM(reasoning_tokens::bigint), 0) AS reasoning_tokens
     FROM usage_events
     WHERE tenant_id = $1
       AND created_at >= $2
@@ -108,12 +116,32 @@ export async function getMonthlyUsage(
 
   const row = result.rows[0];
   if (!row) {
-    return { apiCalls: 0, tokens: 0 };
+    return {
+      apiCalls: 0,
+      tokens: 0,
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+    };
   }
 
   return {
     apiCalls: parseNonNegativeSafeInteger(row.api_calls, "api_calls"),
     tokens: parseNonNegativeSafeInteger(row.tokens, "tokens"),
+    inputTokens: parseNonNegativeSafeInteger(row.input_tokens, "input_tokens"),
+    cachedInputTokens: parseNonNegativeSafeInteger(
+      row.cached_input_tokens,
+      "cached_input_tokens",
+    ),
+    outputTokens: parseNonNegativeSafeInteger(
+      row.output_tokens,
+      "output_tokens",
+    ),
+    reasoningTokens: parseNonNegativeSafeInteger(
+      row.reasoning_tokens,
+      "reasoning_tokens",
+    ),
   };
 }
 
