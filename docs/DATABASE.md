@@ -49,6 +49,7 @@ Businesses that offer AI-powered products or services need a reliable way to tra
 | stripe_sub_id | TEXT | UNIQUE | Stripe subscription identifier |
 | current_period_start | TIMESTAMPTZ | NULLABLE | Start of the current subscription period |
 | current_period_end | TIMESTAMPTZ | NULLABLE | End of the current subscription period |
+| sync_version | BIGINT | NOT NULL, DEFAULT 0, CHECK (sync_version >= 0) | Monotonically incremented optimistic concurrency version for webhook subscription reconciliation |
 | created_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Creation timestamp |
 | updated_at | TIMESTAMPTZ | NOT NULL, DEFAULT now() | Last modification timestamp |
 
@@ -58,6 +59,7 @@ Businesses that offer AI-powered products or services need a reliable way to tra
 | ---- | ---- | ---------- | ----------- |
 | chk_subscriptions_status | CHECK | `status IN ('active', 'past_due', 'unpaid', 'canceled')` | Status must be one of the allowed values |
 | chk_subscriptions_period_valid | CHECK | `((current_period_start IS NULL AND current_period_end IS NULL) OR (current_period_start IS NOT NULL AND current_period_end IS NOT NULL)) AND (current_period_start < current_period_end)` | Both timestamps must be NULL or both must exist, with the start strictly earlier than the end. |
+| chk_subscriptions_sync_version_nonnegative | CHECK | `sync_version >= 0` | Optimistic concurrency synchronization version cannot be negative |
 
 **Cross-table rules**
 
@@ -237,6 +239,7 @@ erDiagram
         text stripe_sub_id UK "nullable for free plans"
         timestamptz current_period_start "nullable"
         timestamptz current_period_end "nullable"
+        bigint sync_version "NOT NULL, default 0, >= 0"
         timestamptz created_at "NOT NULL, default now()"
         timestamptz updated_at "NOT NULL, default now()"
     }

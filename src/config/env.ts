@@ -68,6 +68,14 @@ const stripeProPriceIdSchema = z
     "STRIPE_PRO_PRICE_ID must be a Stripe price ID starting with price_",
   );
 
+const stripeWebhookSecretSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => value.startsWith("whsec_") && value.length > "whsec_".length,
+    "STRIPE_WEBHOOK_SECRET must be a Stripe webhook signing secret starting with whsec_",
+  );
+
 const envSchema = z.object({
   PORT: portSchema,
   NODE_ENV: z
@@ -84,6 +92,7 @@ const envSchema = z.object({
     z.string().trim().min(1).optional(),
   ),
   STRIPE_SECRET_KEY: stripeSecretKeySchema,
+  STRIPE_WEBHOOK_SECRET: stripeWebhookSecretSchema,
   STRIPE_PRO_PRICE_ID: stripeProPriceIdSchema,
   CHECKOUT_SUCCESS_URL: createHttpUrlSchema("CHECKOUT_SUCCESS_URL"),
   CHECKOUT_CANCEL_URL: createHttpUrlSchema("CHECKOUT_CANCEL_URL"),

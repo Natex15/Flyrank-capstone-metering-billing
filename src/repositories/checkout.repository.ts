@@ -212,6 +212,21 @@ export async function findCheckoutById(
   return row ? mapCheckoutSessionRow(row) : null;
 }
 
+export async function findCheckoutByStripeSessionId(
+  client: Queryable,
+  stripeSessionId: string,
+): Promise<CheckoutSessionRecord | null> {
+  const result = await client.query<CheckoutSessionRow>(
+    `SELECT ${CHECKOUT_SESSION_SELECT_COLUMNS}
+     FROM checkout_sessions
+     WHERE stripe_session_id = $1;`,
+    [stripeSessionId],
+  );
+
+  const row = result.rows[0];
+  return row ? mapCheckoutSessionRow(row) : null;
+}
+
 export async function findCheckoutByKey(
   client: Queryable,
   tenantId: string,
@@ -419,6 +434,13 @@ export async function reconcileLostClaimCreationToOpen(
          processing_claimed_until = NULL
      WHERE id = $1
        AND status = 'creating'
+       AND NOT EXISTS (
+         SELECT 1
+         FROM subscriptions s
+         JOIN plans p ON p.id = s.plan_id
+         WHERE s.tenant_id = checkout_sessions.tenant_id
+           AND p.monthly_price_cents > 0
+       )
      RETURNING ${CHECKOUT_SESSION_SELECT_COLUMNS};`,
     [params.id, params.stripeSessionId, params.checkoutUrl, params.expiresAt],
   );

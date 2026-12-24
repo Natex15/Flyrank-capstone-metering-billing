@@ -25,7 +25,7 @@ Invalid environment configuration:
 - `npm run typecheck` — Passed (0 errors)
 - `npm run build` — Passed (0 errors)
 - Separate script and test typecheck (`tsc --ignoreConfig --noEmit ... tests/*.ts scripts/*.ts`) — Passed (0 errors)
-- `npm test -- --reporter=verbose` — Passed (4/4 test files, 55/55 tests passed: `tests/health.test.ts` 1/1, `tests/auth-and-errors.test.ts` 10/10, `tests/metering.test.ts` 18/18, `tests/checkout.test.ts` 26/26)
+- `npm test -- --reporter=verbose` — Passed (5/5 test files, 77/77 tests passed: `tests/health.test.ts` 1/1, `tests/auth-and-errors.test.ts` 10/10, `tests/metering.test.ts` 18/18, `tests/checkout.test.ts` 27/27, `tests/webhook.test.ts` 21/21)
 - `git diff --check` — Passed (no whitespace or formatting issues)
 
 ## Database Connection, Migrations, and Seed Data
@@ -291,10 +291,11 @@ Executed `npm run typecheck`, `npm run build`, separate script/test typecheck, a
  ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > reconciles a late Stripe session onto the reservation when a creation claim expires before recovery finishes
  ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > never returns an unpersisted session when the reservation becomes failed while Stripe creation is executing
  ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > preserves the reservation and prevents duplicate creation when Stripe reconciliation cannot establish the original outcome
+ ✓ tests/checkout.test.ts > POST /checkout activation protection and concurrent recovery regressions > preserves an uncertain creating reservation when an original-key retry receives a definitive Stripe rejection
  ✓ tests/checkout.test.ts > GET /checkout/success and GET /checkout/cancel > returns friendly JSON and HTML acknowledgments without changing subscriptions
 
- Test Files  4 passed (4)
-      Tests  55 passed (55)
+ Test Files  5 passed (5)
+      Tests  77 passed (77)
 ```
 
 ### Live Stripe Test-Mode Checkout Verification (Sanitized)
@@ -306,3 +307,86 @@ Verified end-to-end Stripe test-mode Checkout session creation using an isolated
 - Confirmed via `stripe.checkout.sessions.retrieve(...)`: `livemode: false`, `mode: "subscription"`, `status: "open"`, `currency: "usd"`, `amount_total: 1000`, `client_reference_id` and `metadata.tenantId` matched the tenant UUID.
 - Confirmed `checkout_sessions` persisted `status = 'open'` with `stripe_session_id`, `checkout_url`, and `expires_at`, while `subscriptions` remained on `Free` (`status = 'active'`, `stripe_sub_id = NULL`).
 - Expired the temporary Stripe Checkout session, deleted the temporary Stripe test customer, and removed the temporary database rows so demonstration tenants remain clean.
+
+## Stripe Webhook Processing and Subscription Synchronization
+
+### Webhook Environment Validation Redaction Check
+
+Verified `src/config/env.ts` rejects malformed webhook signing secrets without printing raw values:
+
+```text
+Invalid environment configuration:
+- STRIPE_WEBHOOK_SECRET: STRIPE_WEBHOOK_SECRET must be a Stripe webhook signing secret starting with whsec_
+```
+
+### Subscription Synchronization Version Migration
+
+Applied migration `010_add_subscription_sync_version.sql` to add optimistic concurrency versioning on `subscriptions`:
+
+```text
+$ npm run db:migrate
+Applied 010_add_subscription_sync_version.sql
+
+1 migration applied.
+```
+
+Verified the new column and constraint in PostgreSQL:
+
+- Column `subscriptions.sync_version`: `BIGINT NOT NULL DEFAULT 0`.
+- Constraint `chk_subscriptions_sync_version_nonnegative`: `CHECK ((sync_version >= 0))`.
+
+### Webhook Automated Verification Suite
+
+Executed `npm run typecheck`, `npm run build`, separate script/test typecheck, and `npm test -- --reporter=verbose` using Stripe's test signature helper (`stripe.webhooks.generateTestHeaderString`), real signature verification (`stripe.webhooks.constructEvent`), mocked Stripe subscription retrieval, and PostgreSQL transactions:
+
+```text
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > rejects missing webhook signature with 400
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > rejects invalid webhook signature with 400
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > rejects tampered signed payload with 400
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > rejects live-mode webhook events with 400 and does not store them
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > ignores valid unsupported events with 200 without persisting them
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > stores valid Checkout event as pending with sanitized payload and returns 200
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > deduplicates sequential duplicate webhook deliveries into one database record
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > deduplicates concurrent duplicate webhook deliveries into strictly one database record
+ ✓ tests/webhook.test.ts > POST /webhooks/stripe ingestion and signature verification > returns 503 when PostgreSQL is unavailable during ingestion
+ ✓ tests/webhook.test.ts > Webhook subscription synchronization > upgrades Free to Pro and marks Checkout reservation completed atomically
+ ✓ tests/webhook.test.ts > Webhook subscription synchronization > blocks generation with 402 when subscription becomes past_due and allows generation again on recovery
+ ✓ tests/webhook.test.ts > Webhook subscription synchronization > preserves existing Free plan when subscription update reports incomplete
+ ✓ tests/webhook.test.ts > Webhook subscription synchronization > downgrades Pro to Free on subscription deletion while preserving historical usage
+ ✓ tests/webhook.test.ts > Webhook subscription synchronization > preserves a newer Pro subscription when an old subscription deletion arrives
+ ✓ tests/webhook.test.ts > Webhook subscription synchronization > rolls back all changes atomically if the subscription update transaction fails
+ ✓ tests/webhook.test.ts > Webhook subscription synchronization > rejects customer mismatch safely without modifying the tenant subscription
+ ✓ tests/webhook.test.ts > Webhook background worker retries, alerts, recovery, and concurrency > schedules a retry on temporary worker failure and succeeds on the next attempt
+ ✓ tests/webhook.test.ts > Webhook background worker retries, alerts, recovery, and concurrency > marks event permanently failed and emits structured alert on the third failed attempt
+ ✓ tests/webhook.test.ts > Webhook background worker retries, alerts, recovery, and concurrency > recovers abandoned processing attempts after timeout and alerts if final attempt timed out
+ ✓ tests/webhook.test.ts > Webhook background worker retries, alerts, recovery, and concurrency > allows only one of two concurrent workers to claim the same pending event
+ ✓ tests/webhook.test.ts > Webhook background worker retries, alerts, recovery, and concurrency > prevents a stale worker from applying subscription changes after another worker reclaims the event
+ ✓ tests/webhook.test.ts > Webhook optimistic concurrency control and unsupported subscription states > keeps tenant Free when a delayed active update finishes after a concurrent cancellation
+ ✓ tests/webhook.test.ts > Webhook optimistic concurrency control and unsupported subscription states > keeps subscription past_due when a delayed active update finishes after past_due until fresh reconciliation confirms recovery
+ ✓ tests/webhook.test.ts > Webhook optimistic concurrency control and unsupported subscription states > keeps tenant Free when a delayed Checkout activation finishes after cancellation even when the cancellation leaves Free unchanged
+ ✓ tests/webhook.test.ts > Webhook optimistic concurrency control and unsupported subscription states > processes concurrent subscription updates for different tenants independently without conflict
+ ✓ tests/webhook.test.ts > Webhook optimistic concurrency control and unsupported subscription states > blocks paid access when the currently linked Pro subscription becomes paused while still protecting unrelated newer subscriptions
+ ✓ tests/webhook.test.ts > Webhook optimistic concurrency control and unsupported subscription states > performs a fresh Stripe retrieval when sync_version changes during retrieval before applying changes
+
+ Test Files  5 passed (5)
+      Tests  83 passed (83)
+```
+
+### Live Stripe Test-Mode Webhook Upgrade and Lifecycle Verification (Sanitized)
+
+Verified end-to-end webhook ingestion, signature validation, background worker synchronization, duplicate delivery protection, and subscription downgrade against a live running Express server (`http://localhost:3000`) with Stripe CLI forwarding (`stripe listen --events checkout.session.completed,customer.subscription.updated,customer.subscription.deleted --forward-to localhost:3000/webhooks/stripe`) in test mode:
+
+1. **Live signature rejection:** Sending a request with an invalid `Stripe-Signature` header to `POST http://localhost:3000/webhooks/stripe` returned `400 Bad Request`:
+   ```json
+   {"error":{"code":"INVALID_WEBHOOK_SIGNATURE","message":"Stripe webhook signature verification failed."}}
+   ```
+2. **Initial Free tenant state:** Confirmed the isolated test tenant started on `Free` (`subscriptionStatus: "active"`, `apiCalls: { used: 0, limit: 1000, remaining: 1000 }`, `tokens: { used: 0, limit: 100000, remaining: 100000 }`).
+3. **Live Checkout payment and webhook upgrade:** Created a live Stripe test-mode Checkout session (`cs_test_<redacted>`), completed payment with Stripe's test card, and observed Stripe CLI forward `checkout.session.completed` (`evt_<redacted>`) to `POST http://localhost:3000/webhooks/stripe` (`200 OK`).
+4. **Atomic background worker synchronization:** Within one 2-second polling cycle, the worker verified authoritative Stripe subscription state (`sub_<redacted>`) and atomically updated PostgreSQL:
+   - `subscriptions`: transitioned `Free` → `Pro` (`status: "active"`, `stripe_sub_id: "sub_<redacted>"`, valid billing period start/end).
+   - `checkout_sessions`: transitioned `open` → `completed` (`processing_claim_id: null`).
+   - `webhook_events`: transitioned `pending` → `processed` (`attempts: 1`, `processed_at` set, sanitized payload confirmed free of customer PII).
+   - Usage check confirmed upgraded Pro limits: `apiCalls: { used: 0, limit: 10000, remaining: 10000 }`, `tokens: { used: 0, limit: 1000000, remaining: 1000000 }`.
+5. **Live duplicate delivery protection:** Re-delivering the same signed `stripe_event_id` (`evt_<redacted>`) to `POST http://localhost:3000/webhooks/stripe` returned `200 OK` (`{"received":true}`) while leaving strictly `1` row in `webhook_events` (`attempts: 1`, `status: "processed"`).
+6. **Live downgrade synchronization:** Canceling the temporary Stripe test subscription triggered `customer.subscription.deleted` (`evt_<redacted>`) forwarded by Stripe CLI (`200 OK`), which the background worker processed (`attempts: 1`, `status: "processed"`), restoring the tenant to `Free` (`apiCalls.limit: 1000`, `tokens.limit: 100000`).
+7. **Cleanup:** Deleted the temporary Stripe test customer and removed the temporary database records, verifying `Company A` and `Company B` remained cleanly on `Free` (`active`) with `0` leftover `webhook_events` or `checkout_sessions` rows.

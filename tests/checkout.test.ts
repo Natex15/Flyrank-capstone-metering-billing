@@ -61,6 +61,7 @@ const tenantRaceOriginalFirstId = randomUUID();
 const tenantRaceLostClaimId = randomUUID();
 const tenantFailedMidCreateId = randomUUID();
 const tenantUncertainReconciliationId = randomUUID();
+const tenantUncertainRetryRejectId = randomUUID();
 
 const allTestTenantIds = [
   tenantFreeId,
@@ -86,6 +87,7 @@ const allTestTenantIds = [
   tenantRaceLostClaimId,
   tenantFailedMidCreateId,
   tenantUncertainReconciliationId,
+  tenantUncertainRetryRejectId,
 ];
 
 const testTokens: Record<
@@ -177,6 +179,14 @@ const testTokens: Record<
     membership: {
       userId: "",
       tenantId: tenantFailedMidCreateId,
+      role: "owner",
+    },
+  },
+  "checkout-uncertain-retry-reject-owner": {
+    userId: randomUUID(),
+    membership: {
+      userId: "",
+      tenantId: tenantUncertainRetryRejectId,
       role: "owner",
     },
   },
@@ -285,7 +295,9 @@ beforeAll(async () => {
                             ? `cus_fail_mid_${runId}`
                             : id === tenantUncertainReconciliationId
                               ? `cus_uncertain_${runId}`
-                              : null;
+                              : id === tenantUncertainRetryRejectId
+                                ? `cus_uncertain_retry_${runId}`
+                                : null;
       const base = i * 3;
       tenantValues.push(`($${base + 1}, $${base + 2}, $${base + 3})`);
       tenantParams.push(
@@ -1778,6 +1790,115 @@ describe("POST /checkout activation protection and concurrent recovery regressio
     expect(createSpy).toHaveBeenCalledWith(expect.any(Object), {
       idempotencyKey: `checkout:${reservationId}`,
     });
+  }, 25_000);
+
+  it("preserves an uncertain creating reservation when an original-key retry receives a definitive Stripe rejection", async () => {
+    const origKey = `uncertain-retry-orig-${runId}`;
+    const newKey = `uncertain-retry-new-${runId}`;
+    const createdByStripeIdempotencyKey = new Map<
+      string,
+      Stripe.Checkout.Session
+    >();
+    let stripeCallCount = 0;
+
+    const createSpy = vi
+      .spyOn(stripe.checkout.sessions, "create")
+      .mockImplementation((async (
+        params?: Stripe.Checkout.SessionCreateParams,
+        options?: Stripe.RequestOptions,
+      ) => {
+        stripeCallCount += 1;
+        const stripeIdempKey = options?.idempotencyKey ?? `call_${stripeCallCount}`;
+
+        if (stripeCallCount === 1) {
+          // Simulate Stripe creating the Checkout session before the network times out.
+          const created = buildStripeSession({
+            id: `cs_uncertain_timeout_${runId}`,
+            metadata: {
+              tenantId: tenantUncertainRetryRejectId,
+              checkoutId: String(params?.metadata?.checkoutId ?? ""),
+            },
+          });
+          createdByStripeIdempotencyKey.set(stripeIdempKey, created);
+          throw new Stripe.errors.StripeConnectionError({
+            message: "Simulated network timeout after Stripe created session.",
+          });
+        }
+
+        if (stripeCallCount === 2) {
+          // Simulate a definitive auth rejection on retry; this does not prove attempt 1 failed.
+          throw new Stripe.errors.StripeAuthenticationError({
+            message: "Simulated temporary Stripe authentication failure.",
+          });
+        }
+
+        const existing = createdByStripeIdempotencyKey.get(stripeIdempKey);
+        if (existing) {
+          return existing as never;
+        }
+
+        const extra = buildStripeSession({
+          id: `cs_duplicate_should_not_happen_${stripeCallCount}_${runId}`,
+        });
+        createdByStripeIdempotencyKey.set(stripeIdempKey, extra);
+        return extra as never;
+      }) as never);
+
+    // 1. First request hits timeout after Stripe creates the session -> 503.
+    const firstResponse = await request(app)
+      .post("/checkout")
+      .set("Authorization", "Bearer checkout-uncertain-retry-reject-owner")
+      .set("Idempotency-Key", origKey)
+      .send({ plan: "Pro" });
+
+    expect(firstResponse.status).toBe(503);
+    expect(firstResponse.body.error.code).toBe("SERVICE_UNAVAILABLE");
+
+    // 2. Original-key retry hits StripeAuthenticationError -> 500, but reservation must stay 'creating'.
+    const retryResponse = await request(app)
+      .post("/checkout")
+      .set("Authorization", "Bearer checkout-uncertain-retry-reject-owner")
+      .set("Idempotency-Key", origKey)
+      .send({ plan: "Pro" });
+
+    expect(retryResponse.status).toBe(500);
+    expect(retryResponse.body.error.code).toBe("INTERNAL_SERVER_ERROR");
+
+    const preservedRow = await pool.query<{
+      status: string;
+      processing_claim_id: string | null;
+    }>(
+      "SELECT status, processing_claim_id FROM checkout_sessions WHERE tenant_id = $1 AND idempotency_key = $2;",
+      [tenantUncertainRetryRejectId, origKey],
+    );
+    expect(preservedRow.rows).toEqual([
+      { status: "creating", processing_claim_id: null },
+    ]);
+
+    // 3. New Checkout request with a different key MUST be blocked with 409 (no second Stripe session!).
+    const newKeyResponse = await request(app)
+      .post("/checkout")
+      .set("Authorization", "Bearer checkout-uncertain-retry-reject-owner")
+      .set("Idempotency-Key", newKey)
+      .send({ plan: "Pro" });
+
+    expect(newKeyResponse.status).toBe(409);
+    expect(newKeyResponse.body.error.code).toBe("CHECKOUT_IN_PROGRESS");
+    expect(createdByStripeIdempotencyKey.size).toBe(1);
+
+    // 4. Once auth recovers, retrying the original key replays the original Stripe session.
+    const recoveredResponse = await request(app)
+      .post("/checkout")
+      .set("Authorization", "Bearer checkout-uncertain-retry-reject-owner")
+      .set("Idempotency-Key", origKey)
+      .send({ plan: "Pro" });
+
+    expect(recoveredResponse.status).toBe(200);
+    expect(recoveredResponse.body.data.checkoutSessionId).toBe(
+      `cs_uncertain_timeout_${runId}`,
+    );
+    expect(createdByStripeIdempotencyKey.size).toBe(1);
+    expect(createSpy).toHaveBeenCalledTimes(3);
   }, 25_000);
 });
 

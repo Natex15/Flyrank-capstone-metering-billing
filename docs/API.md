@@ -569,6 +569,7 @@ Returned when Stripe reports that Checkout payment completed while local subscri
 
 - **Raw request body requirement:** This route must capture the exact raw request body bytes before standard JSON body parsing (`express.json()`) runs. Re-serializing parsed JSON can alter whitespace or key formatting and break Stripe's HMAC signature check.
 - **Verification step:** Using the raw request body, the `Stripe-Signature` header, and the configured webhook signing secret, the backend verifies the event before reading or storing it.
+- **Test-mode enforcement:** Verified live-mode events (`livemode: true`) are rejected with `400 Bad Request` (`VALIDATION_ERROR`) and are never stored or processed.
 - **Rejection:** Requests with a missing or invalid `Stripe-Signature` header are rejected immediately with `400 Bad Request` (`INVALID_WEBHOOK_SIGNATURE`) and are not stored in `webhook_events`.
 
 ### 8.3 Supported Events
@@ -612,10 +613,16 @@ Returned once a supported event is durably stored in `webhook_events`, when a ve
   - Sets `last_attempt_at = now()`
   Incrementing `attempts` at claim time guarantees that if a worker crashes mid-processing, the attempt is already counted rather than retrying indefinitely without advancing `attempts`.
 - **Retries, recovery, and failure alerts:**
-  - Webhook processing is limited to `3` total attempts (`1` initial attempt plus `2` retries).
-  - Abandoned `processing` attempts are recovered after a timeout so crashed workers do not leave events stuck indefinitely (scheduling a retry via `next_attempt_at` if `attempts < 3`, or marking permanently `failed` and alerting if `attempts = 3`).
-  - Events that exhaust all `3` attempts remain stored with `status = 'failed'` and a sanitized `error_message` (no secrets or sensitive customer data) and trigger a failure alert.
-- **Out-of-order event handling:** Because Stripe does not guarantee delivery order (for example, a cancellation arriving before an activation), the worker does not blindly apply raw event payloads in arrival order. Instead, it retrieves the current authoritative subscription state from Stripe, verifies tenant ownership, coordinates updates affecting the same tenant, and ensures stale subscription IDs cannot override newer subscriptions.
+  - The background worker polls every `2` seconds using a sequential loop that waits for each iteration to complete before scheduling the next poll.
+  - Webhook processing is limited to `3` total attempts (`1` initial attempt plus `2` retries: `10` seconds after the first failure, `30` seconds after the second failure).
+  - Abandoned `processing` attempts are recovered after a `5`-minute timeout so crashed workers do not leave events stuck indefinitely (scheduling an immediate retry via `next_attempt_at` if `attempts < 3`, or marking permanently `failed` and alerting if `attempts = 3`).
+  - Events that exhaust all `3` attempts remain stored with `status = 'failed'`, `next_attempt_at = NULL`, and a sanitized `error_message` (no secrets or sensitive customer data), and emit a structured error-level console alert:
+    ```text
+    [WEBHOOK_ALERT] Processing exhausted
+    event=<stripe_event_id> attempts=3
+    ```
+  - **Demo monitoring:** During local demos, operators monitor the Express process stderr/console stream for `[WEBHOOK_ALERT]` entries (for example, watching `npm run dev` output or filtering logs for `[WEBHOOK_ALERT]`) and can inspect exhausted rows directly in PostgreSQL (`SELECT stripe_event_id, type, attempts, error_message, last_attempt_at FROM webhook_events WHERE status = 'failed' AND attempts = 3;`).
+- **Out-of-order and concurrent event handling:** Because Stripe does not guarantee delivery order (for example, a cancellation arriving before an activation) and multiple workers may process distinct events affecting the same tenant simultaneously, the worker does not blindly apply raw event payloads in arrival order. Instead, it resolves the tenant and captures `subscriptions.sync_version` **before** retrieving the authoritative subscription state from Stripe, verifies tenant ownership, acquires the tenant `FOR UPDATE` lock inside the commit transaction, and compares the current `sync_version` against the captured version. If another reconciliation committed while Stripe retrieval was in flight, the worker rolls back and retries reconciliation with a fresh Stripe retrieval. Every committed reconciliation increments `sync_version` — including reconciliations that intentionally leave the local subscription unchanged — so delayed stale Stripe responses can never overwrite newer cancellations or payment restrictions, while stale subscription IDs cannot override newer subscriptions.
 - **Atomic database updates:** Updating `subscriptions` and marking the `webhook_events` row as `processed` (setting `processed_at`) execute inside a single PostgreSQL transaction (`BEGIN ... COMMIT`, rolling back both changes on failure). This prevents a crash between steps from leaving a tenant upgraded while the event stays unprocessed.
 
 #### Retry Policy
@@ -631,6 +638,7 @@ Returned once a supported event is durably stored in `webhook_events`, when a ve
 | Status Code | Error Code | When Returned |
 | ----------- | ---------- | ------------- |
 | `400` | `INVALID_WEBHOOK_SIGNATURE` | Missing or invalid `Stripe-Signature` header or signature verification failure |
+| `400` | `VALIDATION_ERROR` | Verified event is from Stripe live mode (`livemode: true`) |
 | `500` | `INTERNAL_SERVER_ERROR` | Unexpected server failure |
 | `503` | `SERVICE_UNAVAILABLE` | PostgreSQL is temporarily unavailable and the verified event could not be durably stored |
 
@@ -656,11 +664,17 @@ Local subscription statuses are restricted to `active`, `past_due`, `unpaid`, an
 | `active` (with recognized `Pro` price) | `Pro`, `active` | Allowed within `Pro` monthly quotas |
 | `past_due` | `Pro`, `past_due` | Blocked with `402 Payment Required` |
 | `unpaid` | `Pro`, `unpaid` | Blocked with `402 Payment Required` |
-| `canceled` | `Free`, `active` | Allowed within `Free` monthly quotas |
-| `incomplete` | Existing eligible plan unchanged (no new `Pro` access) | Governed by existing eligible plan |
-| `incomplete_expired` | Existing eligible plan unchanged (no `Pro` access) | Governed by existing eligible plan |
+| `canceled` (matching current `stripe_sub_id`) | `Free`, `active` | Allowed within `Free` monthly quotas |
+| `incomplete` / `incomplete_expired` (unlinked or non-matching `stripe_sub_id`) | Existing eligible plan unchanged (no new `Pro` access) | Governed by existing eligible plan |
+| Unsupported / unexpected status (e.g., `paused`, `trialing`, or unrecognized status) on the **currently linked `Pro` subscription** (`stripe_sub_id` matches) | `Pro`, `unpaid` | Blocked with `402 Payment Required` |
+| Unsupported / unexpected status on an **unlinked, older, or unrelated subscription** (`stripe_sub_id` does not match) | Existing eligible plan unchanged (no paid access granted; newer `Pro` subscription protected) | Governed by existing eligible plan |
 
-Trials and paused subscriptions are outside initial scope. Any unexpected Stripe status is handled explicitly without granting paid access.
+#### Unsupported Subscription State Policy
+
+Trials, paused subscriptions, and any unexpected Stripe subscription statuses are outside supported active billing states and must never grant or silently retain active `Pro` privileges:
+
+- **Currently linked paid subscription (`subscriptions.stripe_sub_id` matches):** If Stripe reports an unsupported status (such as `paused`, `trialing`, or any unrecognized status) for the tenant's currently linked `Pro` subscription, reconciliation immediately transitions the local subscription to `Pro` with `status = 'unpaid'` while keeping `stripe_sub_id` linked (and preserving existing valid billing period timestamps if Stripe does not provide new ones). This blocks `POST /generate` with `402 PAYMENT_REQUIRED`, prevents creating a duplicate paid subscription via `POST /checkout` (`409 ALREADY_SUBSCRIBED`), preserves read-only `GET /usage` visibility (`subscriptionStatus: "unpaid"`), and allows clean recovery to `Pro` (`active`) if Stripe resumes the subscription or clean downgrade to `Free` (`active`) if Stripe cancels it.
+- **Unlinked or unrelated subscriptions (`subscriptions.stripe_sub_id` does not match):** If an unsupported status arrives for a subscription that is not the tenant's currently linked `stripe_sub_id` (for example, a `Free` tenant's incomplete/paused attempt or an older subscription belonging to a tenant who already upgraded to a newer `Pro` subscription), the existing local subscription is left unchanged — never granting paid access and continuing to protect unrelated newer `Pro` subscriptions — while still incrementing `sync_version` on commit.
 
 ### 9.2 Upgrade Behavior
 

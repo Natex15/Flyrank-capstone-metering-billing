@@ -19,7 +19,7 @@ The relational schema separates tenant identity, membership authorization, plan 
 - **`tenants`** — Organization records and optional `stripe_customer_id`.
 - **`tenant_memberships`** — Maps each Supabase `auth.users` ID (unique) to one tenant with an application role (`owner` or `member`).
 - **`plans`** — Reusable plan definitions (`Free`, `Pro`), monthly quotas, integer `monthly_price_cents`, and `stripe_price_id` for paid tiers.
-- **`subscriptions`** — One-to-one tenant subscription state (`active`, `past_due`, `unpaid`, `canceled`), `stripe_sub_id`, and billing period bounds.
+- **`subscriptions`** — One-to-one tenant subscription state (`active`, `past_due`, `unpaid`, `canceled`), `stripe_sub_id`, billing period bounds, and optimistic concurrency `sync_version`.
 - **`checkout_sessions`** — Tracks tenant Checkout reservations (`creating`, `open`, `awaiting_activation`, `completed`, `expired`, `failed`) with composite `(tenant_id, idempotency_key)` uniqueness, PostgreSQL processing-claim leases (`processing_claim_id`, `processing_claimed_until`) for cross-instance recovery coordination, and a partial unique index preventing multiple outstanding or pending-activation Checkouts per tenant.
 - **`usage_events`** — Immutable billable records storing `api_calls`, token breakdowns (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`), `idempotency_key`, and original `response_body`.
 - **`webhook_events`** — Durable queue of verified Stripe events keyed by unique `stripe_event_id`, with `status`, `attempts` (max 3), `last_attempt_at`, `next_attempt_at`, and `processed_at`.
@@ -69,7 +69,7 @@ To guarantee exactly-once metering and prevent race conditions across concurrent
 - **Duplicate detection before quota enforcement** — Existing keys are checked before subscription status and quota checks so retrying a previously succeeded request still replays safely even if quotas are now exhausted.
 - **PostgreSQL transactions with tenant-level `SELECT FOR UPDATE`** — Locking the tenant row serializes concurrent `/generate` requests for the same tenant without blocking other tenants.
 - **Atomic quota checking and usage recording** — Reading subscription/plan state, aggregating current UTC monthly usage, checking API and token limits, and inserting the usage event execute inside a single transaction.
-- **Unique Stripe event IDs and atomic subscription synchronization** — `webhook_events.stripe_event_id` deduplicates redeliveries, and the worker updates `subscriptions` and marks the webhook event `processed` within one database transaction (and `POST /checkout` uses a tenant-scoped Stripe idempotency key).
+- **Unique Stripe event IDs, optimistic concurrency control, and atomic subscription synchronization** — `webhook_events.stripe_event_id` deduplicates redeliveries, workers capture `subscriptions.sync_version` before retrieving authoritative Stripe state and retry with a fresh Stripe fetch if `sync_version` changed before acquiring the tenant `FOR UPDATE` lock, and every committed reconciliation increments `sync_version` and marks the webhook event `processed` within one database transaction (while `POST /checkout` uses a tenant-scoped Stripe idempotency key).
 
 Metering transactions follow this sequence:
 

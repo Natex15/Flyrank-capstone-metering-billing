@@ -64,6 +64,7 @@ type ReservationOutcome =
       plan: CheckoutPlan & { stripePriceId: string };
       checkout: CheckoutSessionRecord;
       claimId: string;
+      isNewReservation: boolean;
     }
   | {
       kind: "verify_expired_same_key";
@@ -354,6 +355,7 @@ async function runReservationTransaction(
           plan: configuredPlan,
           checkout: claimed,
           claimId,
+          isNewReservation: false,
         };
       }
 
@@ -562,6 +564,7 @@ async function runReservationTransaction(
       plan: configuredPlan,
       checkout: reserved,
       claimId,
+      isNewReservation: true,
     };
   } catch (error) {
     try {
@@ -1139,6 +1142,7 @@ async function executeStripeCheckoutCreation(
   checkout: CheckoutSessionRecord,
   claimId: string,
   processingClaimLeaseMs: number,
+  isNewReservation: boolean,
 ): Promise<CheckoutResponseBody> {
   let claimResolved = false;
 
@@ -1161,11 +1165,13 @@ async function executeStripeCheckoutCreation(
         );
       } catch (error) {
         if (isDefinitiveStripeRejection(error)) {
-          try {
-            await markCheckoutFailed(pool, checkout.id, claimId);
-            claimResolved = true;
-          } catch {
-            // Ignore secondary cleanup errors so the original failure is reported safely.
+          if (isNewReservation) {
+            try {
+              await markCheckoutFailed(pool, checkout.id, claimId);
+              claimResolved = true;
+            } catch {
+              // Ignore secondary cleanup errors so the original failure is reported safely.
+            }
           }
           throw new AppError(
             500,
@@ -1229,11 +1235,17 @@ async function executeStripeCheckoutCreation(
       );
     } catch (error) {
       if (isDefinitiveStripeRejection(error)) {
-        try {
-          await markCheckoutFailed(pool, checkout.id, claimId);
-          claimResolved = true;
-        } catch {
-          // Ignore secondary cleanup errors so the original failure is reported safely.
+        // Only mark the reservation failed on a definitive rejection of the initial
+        // creation attempt. If an earlier attempt had an uncertain outcome, preserve
+        // the reservation so a later rejection (e.g. auth error) cannot unlock a
+        // duplicate payable Checkout session.
+        if (isNewReservation) {
+          try {
+            await markCheckoutFailed(pool, checkout.id, claimId);
+            claimResolved = true;
+          } catch {
+            // Ignore secondary cleanup errors so the original failure is reported safely.
+          }
         }
         throw new AppError(
           500,
@@ -1454,6 +1466,7 @@ export async function createCheckoutSession(
       outcome.checkout,
       outcome.claimId,
       timings.processingClaimLeaseMs,
+      outcome.isNewReservation,
     );
     inFlightCheckouts.set(outcome.checkout.id, creationPromise);
 

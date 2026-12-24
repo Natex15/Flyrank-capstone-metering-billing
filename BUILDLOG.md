@@ -239,6 +239,13 @@
 - Helped me learn why capturing a single post-lock PostgreSQL `clock_timestamp()` prevents subtle UTC month-boundary mismatches between quota evaluation and stored `usage_events.created_at` values when requests wait on a row lock.
 - Helped me learn how to structure strict Zod v4 schemas, route-scoped JSON body parsing, and real concurrent PostgreSQL tests that clean up temporary tenants without disturbing seeded demo data.
 
+**What I learned**
+
+- I learned that `supabase.auth.getClaims()` verifies the JWT signature instead of just decoding it, and that we should return `503` for auth or database outages instead of `401` or `403` so clients don't get falsely logged out during temporary infrastructure issues.
+- I learned why capturing one PostgreSQL `clock_timestamp()` after acquiring the tenant's `SELECT ... FOR UPDATE` lock matters: if a request waits on a lock across a UTC month rollover, reusing that post-lock timestamp keeps the quota check and the inserted `usage_events.created_at` in the exact same month.
+- I learned why keeping `express.json()` scoped to JSON routes instead of globally on `app` makes it easier to preserve raw request bodies for Stripe webhook verification later.
+- I learned that when pricing isn't implemented yet, it's better to return an explicit `pending` cost state on `GET /usage` rather than returning placeholder or fake numbers.
+
 **What I changed or corrected**
 
 - Clarified that my local agent guidelines live under `.agents/AGENTS.md` (which is intentionally ignored in `.gitignore`), and kept previous build log entries untouched so `BUILDLOG.md` remains strictly append-only.
@@ -264,6 +271,13 @@
 - Helped me learn how Express `body-parser` categorizes request-body errors (`entity.parse.failed`, `entity.too.large`, `charset.unsupported`, `encoding.unsupported`) and why RFC 7159 treats `utf-*` charsets differently from non-UTF charsets like `iso-8859-1`.
 - Helped me learn why `Retry-After` must check both `monthlyApiLimit >= 1` and `requestedTokens <= monthlyTokenLimit` even when the API call quota check triggers first.
 - Helped me learn why PostgreSQL `JSONB` canonicalizes object key order on readback, so replayed responses should be verified with structural deep equality rather than key-order-sensitive string comparisons.
+
+**What I learned**
+
+- I learned how Express `body-parser` classifies request body failures into specific error types like `entity.too.large` (`413`), `charset.unsupported` / `encoding.unsupported` (`415`), and `entity.parse.failed` (`400`), and why `utf-*` charsets are allowed for JSON under RFC 7159 while non-UTF charsets like `iso-8859-1` are rejected.
+- I learned that `Retry-After` should only be included on `429` responses if retrying after the UTC monthly reset could actually succeed, which means checking both API call and token limits even when API quota fails first.
+- I learned that PostgreSQL `JSONB` reorders object keys when storing and reading back JSON, so comparing replayed idempotent responses should check structural equality rather than raw key order.
+- I confirmed in practice with real Supabase Auth users (Alice, Bob, and Charlie) that members of the same tenant share one usage total while separate tenants remain completely isolated.
 
 **What I changed or corrected**
 
@@ -292,6 +306,13 @@
 - Helped me learn why uncertain network/timeout errors from Stripe must preserve the `creating` reservation so retries reuse the same persisted UUID as the Stripe idempotency key (`checkout:<uuid>`), whereas definitive 4xx rejections can mark the reservation `failed` and stale `creating` or locally expired `open` rows can be safely reconciled against Stripe before releasing the tenant lock.
 - Helped me learn how `pg` handles sequential vs. overlapping queries on a single checked-out `PoolClient` (and why overlapping calls trigger a `pg@9` deprecation warning) as well as how to keep test setup fast over remote PostgreSQL using batched multi-row inserts.
 
+**What I learned**
+
+- I learned that we should never hold a PostgreSQL transaction open while calling an external API like Stripe. Using a `creating` -> `open` reservation row with a partial unique index prevents duplicate Checkout sessions without blocking database connections during network calls.
+- I learned why temporary Stripe timeouts have to preserve the `creating` reservation: reusing the reservation's UUID as the Stripe idempotency key (`checkout:<uuid>`) makes retries safe so Stripe returns the same session instead of creating a second one.
+- I learned that `POST /checkout` should only read pricing from our `plans` table and never trust client-supplied prices or upgrade the local subscription early before Stripe confirms payment.
+- I learned that running overlapping queries with `Promise.all` on a single `pg` `PoolClient` triggers a deprecation warning and should be run sequentially inside a transaction instead.
+
 **What I changed or corrected**
 
 - Batched tenant and subscription inserts in `tests/checkout.test.ts`'s `beforeAll` hook into single multi-row `INSERT` statements and configured `fileParallelism: false` in `vitest.config.ts` so remote Supabase latency does not cause hook timeouts or pooler contention between test files.
@@ -317,8 +338,78 @@
 - Helped me learn how PostgreSQL lease tokens (`processing_claim_id` and `processing_claimed_until`) coordinate Checkout creation, original-key retries, and stale recovery safely across multiple backend instances instead of relying only on an in-memory map.
 - Helped me learn why absence from `stripe.checkout.sessions.list` (especially with pagination or Stripe's idempotency retention window) does not prove the original creation failed, and why persistence failures must never fall through to return an unpersisted Stripe Checkout URL.
 
+**What I learned**
+
+- I learned that marking a Checkout session `completed` before the webhook worker updates `subscriptions` leaves a race window where a user could create a second payable Checkout session while still showing as `Free`. Keeping an intermediate `awaiting_activation` state inside the partial unique index closes that gap until the webhook finalizes the upgrade.
+- I learned how database-backed lease columns (`processing_claim_id` and `processing_claimed_until`) coordinate retries and abandoned-session recovery safely across multiple server instances, whereas an in-memory `Map` only protects a single Node process.
+- I learned that not finding a session in `stripe.checkout.sessions.list` doesn't prove the original Checkout creation failed, so uncertain reservations should be preserved instead of marked `failed`, and we must never return a Stripe Checkout URL if persisting it to PostgreSQL failed.
+
 **What I changed or corrected**
 
 - Replaced direct `markCheckoutCompleted` calls in `src/services/checkout.service.ts` with `markCheckoutAwaitingActivation` so only the webhook worker marks a Checkout session `completed` alongside the local `subscriptions` update.
 - Updated `reconcileAbandonedCreatingCheckout` to paginate `stripe.checkout.sessions.list` (`limit: 100`) and preserve uncertain `creating` reservations when no match is found, only releasing reservations on definitive creation failures, confirmed pre-customer abandonment, or confirmed expiration.
 - Replaced the fallthrough return in `executeStripeCheckoutCreation` with strict persistence verification that only returns an existing `open` row matching the exact `stripe_session_id` (and reconciles lost-claim `creating` rows before rejecting with `409 CHECKOUT_IN_PROGRESS`).
+
+
+### Session 12 - Stripe Webhook Processing, Subscription Synchronization, and Background Worker
+
+**Date:** 2026-12-24
+
+**What I worked on**
+
+- Fixed the Checkout uncertain-creation followed by a rejected retry edge case in `src/services/checkout.service.ts` by tracking `isNewReservation` so only initial creation rejections mark a reservation `failed`, hardened `reconcileLostClaimCreationToOpen` in `src/repositories/checkout.repository.ts` so authoritative paid subscriptions take priority over late Checkout creation responses, and added a stateful regression test in `tests/checkout.test.ts`.
+- Extended `src/config/env.ts` to validate `STRIPE_WEBHOOK_SECRET` (`whsec_...`) and configured raw-body Stripe webhook ingestion in `src/routes/webhook.routes.ts`, `src/controllers/webhook.controller.ts`, and `src/app.ts` with signature verification, live-mode rejection, unsupported event ignoring, sanitized payload storage, and `503` responses when PostgreSQL is unavailable.
+- Implemented `src/repositories/webhook.repository.ts` (`insertWebhookEvent`, `claimNextWebhookEvent` using `FOR UPDATE SKIP LOCKED`, `verifyWebhookEventClaim`, `markWebhookProcessed`, `markWebhookFailed`, `scheduleWebhookRetry`, and `recoverAbandonedEvents`) and added subscription reconciliation helpers in `src/repositories/subscription.repository.ts`.
+- Implemented authoritative Stripe subscription synchronization for `checkout.session.completed`, `customer.subscription.updated`, and `customer.subscription.deleted` in `src/services/webhook.service.ts` inside tenant-locked PostgreSQL transactions, plus the polling background worker with retries (`10s` / `30s`), abandoned timeout recovery (`5m`), structured `[WEBHOOK_ALERT]` logging, and graceful shutdown in `src/jobs/webhook.worker.ts` and `src/server.ts`.
+- Added 21 automated webhook tests in `tests/webhook.test.ts` (bringing the suite to 77 passing tests across 5 files), verified a live Stripe test-mode upgrade (`Free` -> `Pro`), duplicate delivery protection, and live cancellation downgrade using `stripe listen` and the running server, and updated `docs/API.md` and `EVIDENCE.md`.
+
+**How AI helped**
+
+- Helped me learn why a definitive Stripe rejection on a retry of an existing `creating` reservation does not prove the earlier timed-out attempt failed, and why tracking `isNewReservation` prevents unlocking a second payable Checkout session.
+- Helped me learn how `FOR UPDATE SKIP LOCKED` claims jobs safely across concurrent workers and how using `attempts` as a generation check inside the subscription-update transaction stops a stale worker from overwriting a newer worker's state.
+- Helped me learn that newer Stripe API versions (`2026-12-16.endive`) expose subscription billing period bounds on `SubscriptionItem` rather than the top-level `Subscription` object, and how to read item-level period bounds with a safe fallback.
+
+**What I learned**
+
+- I learned that even a definitive Stripe error like an authentication failure on a retry doesn't tell us whether an earlier timed-out Checkout request actually created a session on Stripe, so we should only mark a reservation `failed` on a definitive failure of the initial creation attempt.
+- I learned how `FOR UPDATE SKIP LOCKED` lets multiple background workers claim distinct webhook rows without blocking each other, and why verifying `status = 'processing' AND attempts = $2` inside the same transaction that updates `subscriptions`, `checkout_sessions`, and `webhook_events` guarantees both atomicity and protection against stale workers.
+- I learned why webhook handlers shouldn't trust raw event payloads in arrival order or store sensitive customer fields: storing only minimal sanitized identifiers and always fetching the authoritative Stripe subscription state protects against out-of-order deliveries and stale cancellations downgrading newer subscriptions.
+- I learned to keep background worker startup in `src/server.ts` instead of `src/app.ts` so automated tests importing `app` don't spin up polling loops unexpectedly, while still supporting graceful `SIGINT`/`SIGTERM` shutdown.
+
+**What I changed or corrected**
+
+- Updated `extractSubscriptionPeriod` in `src/services/webhook.service.ts` to read `current_period_start` and `current_period_end` from the matching `Stripe.SubscriptionItem` first with a top-level fallback after checking the installed Stripe SDK v23 (`2026-12-16.endive`) types.
+- Expanded `isDatabaseUnavailableError` in `src/middleware/error.middleware.ts` to cover additional PostgreSQL connection error codes (`08001`, `08004`, `53300`) so ingestion outages consistently return `503 SERVICE_UNAVAILABLE`.
+- Updated `docs/API.md` to document live-mode webhook rejection (`400 VALIDATION_ERROR`), retry timing, and demo monitoring of `[WEBHOOK_ALERT]` failure logs.
+
+
+### Session 13 - Webhook Optimistic Concurrency Control and Unsupported Subscription States
+
+**Date:** 2026-12-24
+
+**What I worked on**
+
+- Resolved the concurrent webhook subscription synchronization race where two workers processing distinct events for the same tenant could retrieve different Stripe states before acquiring the tenant lock and allow a delayed stale `active` response to overwrite a committed cancellation or `past_due` restriction.
+- Created and applied `database/migrations/010_add_subscription_sync_version.sql` to add `sync_version BIGINT NOT NULL DEFAULT 0` (with `chk_subscriptions_sync_version_nonnegative`) to `subscriptions`.
+- Updated `src/repositories/subscription.repository.ts` to select `sync_version` in `findSubscriptionDetailsByTenantId`, guard and increment `sync_version` in `updateSubscriptionToPro` and `downgradeSubscriptionToFree`, and add `restrictLinkedSubscriptionToUnpaid` and `incrementSubscriptionSyncVersion`.
+- Updated both `handleCheckoutSessionCompleted()` and `handleSubscriptionLifecycleEvent()` in `src/services/webhook.service.ts` to resolve the tenant and read `sync_version` before retrieving the authoritative Stripe subscription state, compare `sync_version` after acquiring the tenant `FOR UPDATE` lock and verifying the webhook claim, roll back and retry with a fresh Stripe retrieval whenever `sync_version` changed while Stripe was in flight, and increment `sync_version` on every committed reconciliation (including reconciliations that intentionally leave the local subscription unchanged).
+- Defined and implemented an explicit unsupported subscription state policy: unsupported Stripe statuses (such as `paused`, `trialing`, or unrecognized states) affecting the currently linked paid subscription immediately transition the local subscription to `Pro` (`unpaid`) so paid generation is blocked with `402 PAYMENT_REQUIRED` and duplicate Checkout creation is blocked with `409 ALREADY_SUBSCRIBED`, while unrelated or older subscriptions never overwrite a `Free` tenant or a newer active `Pro` subscription.
+- Added 6 regression tests in `tests/webhook.test.ts` (bringing the suite to 83 passing tests across 5 test files) and updated `docs/DATABASE.md` (including the ERD), `docs/DESIGN.md`, `docs/API.md`, and `EVIDENCE.md`.
+
+**How AI helped**
+
+- Helped me learn how optimistic concurrency control with a monotonic `sync_version` column prevents a delayed Stripe API response from overwriting a newer committed subscription state across concurrent workers processing different webhook events for the same tenant.
+- Helped me learn why `sync_version` has to be captured before calling Stripe and incremented even on reconciliations that intentionally leave the local subscription unchanged (such as a cancellation arriving while the tenant is still `Free`), so a delayed `checkout.session.completed` activation still detects the commit and re-fetches authoritative Stripe state.
+- Helped me learn how transitioning the currently linked `Pro` subscription to local `unpaid` status for unsupported Stripe states like `paused` revokes active paid access immediately while keeping `stripe_sub_id` linked for clean future recovery or cancellation and preserving unrelated newer subscriptions.
+
+**What I learned**
+
+- I learned that protecting a single webhook row with `FOR UPDATE SKIP LOCKED` and claim-version checks only prevents duplicate processing of the *same* event; two workers processing *different* events for the same tenant still need optimistic concurrency control (`sync_version`) around the external Stripe read so a slower network response can never overwrite a newer commit.
+- I learned why incrementing `sync_version` on intentional no-op reconciliations matters: if `customer.subscription.deleted` runs while the tenant is still `Free`, bumping `sync_version` signals any concurrent `checkout.session.completed` worker with an older `active` snapshot to roll back and re-query Stripe before committing.
+- I learned that silently preserving existing local state on unexpected Stripe statuses like `paused` is unsafe when the tenant is already on `Pro`, because it leaves paid privileges active; restricting only the currently linked `stripe_sub_id` to `unpaid` blocks `POST /generate` (`402`) without risking downgrading a newer unrelated subscription.
+
+**What I changed or corrected**
+
+- Moved tenant resolution and `preTxSub` (`sync_version`) reads ahead of `stripe.subscriptions.retrieve` in both `handleCheckoutSessionCompleted()` and `handleSubscriptionLifecycleEvent()` (with a fallback discovery fetch in lifecycle handling that still re-reads `sync_version` before the authoritative reconciliation fetch).
+- Replaced the silent pass-through branch for unsupported Stripe statuses in `src/services/webhook.service.ts` with `restrictLinkedSubscriptionToUnpaid` whenever `currentSub.stripeSubId === stripeSub.id`, while keeping `incrementSubscriptionSyncVersion` as a guaranteed commit step across all branches.
+- Updated `docs/DATABASE.md`, `docs/DESIGN.md`, and `docs/API.md` to document `subscriptions.sync_version`, the optimistic concurrency retry flow, and the unsupported subscription state policy.

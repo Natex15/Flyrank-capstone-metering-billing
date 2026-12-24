@@ -8,8 +8,11 @@ const UNAVAILABLE_ERROR_CODES = new Set([
   "ENOTFOUND",
   "EAI_AGAIN",
   "08000",
+  "08001",
   "08003",
+  "08004",
   "08006",
+  "53300",
   "57P01",
   "57P02",
   "57P03",
@@ -100,7 +103,9 @@ function isDatabaseUnavailableError(err: unknown): boolean {
       msg.includes("connection timeout") ||
       msg.includes("timeout expired") ||
       msg.includes("timeout exceeded") ||
-      msg.includes("connect etimedout")
+      msg.includes("connect etimedout") ||
+      msg.includes("cannot connect") ||
+      msg.includes("database unavailable")
     );
   }
 
