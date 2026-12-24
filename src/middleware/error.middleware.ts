@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { AppError } from "../utils/app-error.js";
+import { logDatabaseError, logServerError } from "../utils/safe-logger.js";
 
 const UNAVAILABLE_ERROR_CODES = new Set([
   "ECONNREFUSED",
@@ -114,7 +115,7 @@ function isDatabaseUnavailableError(err: unknown): boolean {
 
 export function errorMiddleware(
   err: unknown,
-  _req: Request,
+  req: Request,
   res: Response,
   next: NextFunction,
 ): void {
@@ -152,6 +153,11 @@ export function errorMiddleware(
   }
 
   if (isDatabaseUnavailableError(err)) {
+    logDatabaseError("http_request", err, {
+      method: req.method,
+      path: req.path,
+      status: 503,
+    });
     res.status(503).json({
       error: {
         code: "SERVICE_UNAVAILABLE",
@@ -160,6 +166,12 @@ export function errorMiddleware(
     });
     return;
   }
+
+  logServerError("unhandled_request_error", err, {
+    method: req.method,
+    path: req.path,
+    status: 500,
+  });
 
   res.status(500).json({
     error: {

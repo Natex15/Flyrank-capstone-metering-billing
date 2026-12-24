@@ -446,3 +446,41 @@
 
 - Updated `tests/pricing.test.ts`'s `beforeAll` seed query for previous-month and next-month boundary events to explicitly cast `$1::uuid` in each `UNION ALL` branch after PostgreSQL rejected the untyped parameter as `text` for UUID column `tenant_id`.
 - Replaced the temporary `PendingCostSummary` (`status: "pending"`, `null` values) in `src/types/usage.types.ts`, `src/services/usage.service.ts`, `tests/metering.test.ts`, and `docs/API.md` with `CalculatedCostSummary` (`status: "calculated"` and exact integer microdollar fields) now that the pricing service is implemented.
+
+
+
+## Final Hardening and Submission Preparation
+
+### Session 15 - Test Environment Isolation, Safe Logging, Readiness Endpoint, and Submission Guide
+
+**Date:** 2026-12-24
+
+**What I worked on**
+
+- Created the repository submission manifest in `capstone.yaml` declaring the run (`npm run dev`), seed (`npm run db:seed`), and test (`npm test`) commands, local base URL (`http://localhost:3000`), and API endpoints (`/health`, `/ready`, `/generate`, `/usage`, `/checkout`, `/webhooks/stripe`).
+- Isolated the automated test environment onto a dedicated `TEST_DATABASE_URL` (backed locally by a Docker `postgres:16-alpine` container on port `5433`) by adding `src/utils/test-database.ts`, `tests/setup.ts` wired into `vitest.config.ts` (`setupFiles`), optional `TEST_DATABASE_URL` validation in `src/config/env.ts`, `.env.example` documentation, `scripts/setup-test-db.ts` (`npm run db:test:setup`), and a test-only blocking Stripe `HttpClient` in `src/config/stripe.ts` so unmocked live Stripe network requests fail immediately during tests.
+- Created `src/utils/safe-logger.ts` and sanitized production and CLI error logging across `src/config/database.ts`, `src/middleware/error.middleware.ts`, `src/jobs/webhook.worker.ts`, `scripts/configure-stripe-price.ts`, `scripts/migrate.ts`, `scripts/seed.ts`, and `scripts/test-db.ts`, preserving `[WEBHOOK_ALERT]` exhaustion alerts while ensuring bearer tokens, authorization headers, PostgreSQL connection strings, Stripe keys, and webhook secrets are never logged.
+- Added the unauthenticated PostgreSQL readiness endpoint `GET /ready` in `src/controllers/health.controller.ts` and `src/routes/health.routes.ts` executing `SELECT 1;` with a bounded 3-second timeout (`200 OK` when connected, `503 SERVICE_UNAVAILABLE` without internal details when unavailable) and updated `docs/API.md` and `docs/DESIGN.md`.
+- Added a bounded 10-second shutdown timeout and `server.closeIdleConnections()` call to `src/server.ts` and verified clean live `SIGINT` shutdown (`exitCode: 0`).
+- Added 13 new automated tests across `tests/health.test.ts` (readiness success, sanitized 503 failure, bounded timeout) and `tests/hardening.test.ts` (test database isolation normalization, blocked Stripe network client, and log redaction), bringing the suite to 112 passing tests across 7 files.
+- Expanded `README.md` into a complete clean-machine evaluator guide including the Mermaid architecture diagram, tested Node/npm versions (`24.14.1` / `11.21.3`), full environment variable table, Supabase Auth + `tenant_memberships` SQL setup, Stripe CLI webhook workflow, isolated test DB instructions, and honest known limitations, then ran clean installation verification and all 5 behavioral acceptance probes and finalized `EVIDENCE.md`.
+
+**How AI helped**
+
+- Helped me learn why plain string equality is insufficient for database isolation checks and how normalizing protocols, default ports, loopback aliases (`localhost`, `127.0.0.1`, `[::1]`), credentials, and Supabase direct-vs-pooler project references prevents accidental writes against the application database.
+- Helped me learn how a custom test-only `Stripe.HttpClient` blocks accidental live Stripe network requests globally across Vitest tests without interfering with local webhook signature verification or `vi.spyOn` mocks.
+- Helped me learn how to structure bounded readiness probes (`Promise.race` with `.catch()` cleanup and `unref()` timers) and bounded graceful shutdown timeouts (`server.closeIdleConnections()`) so stalled dependencies or idle keep-alive sockets cannot hang health checks or process termination.
+- Helped me learn how to centralize structured error logging in `src/utils/safe-logger.ts` so only safe operation identifiers and error codes are recorded while raw dependency error messages and secrets are excluded.
+
+**What I learned**
+
+- I learned that isolating Vitest onto a dedicated `TEST_DATABASE_URL` makes automated tests both safer (preventing `claimNextWebhookEvent` or temporary test rows from ever touching the application database) and dramatically faster (the full 112-test suite dropped to ~3.6 seconds against a local Docker PostgreSQL test database).
+- I learned that TLS configuration needs to differentiate between remote hosts (where verified CA TLS must always be enforced regardless of URL query parameters) and local loopback test databases (where Supabase's bundled CA certificate doesn't apply unless an explicit TLS `sslmode` is configured).
+- I learned that in Vitest setup files, storing the original `DATABASE_URL` on a process-scoped symbol prevents false-positive isolation rejections if a worker process is reused across test files after `process.env.DATABASE_URL` has been reassigned to `TEST_DATABASE_URL`.
+- I learned that PostgreSQL `JSONB` normalizes object key order when storing `response_body`, so verifying idempotency replay requires semantic deep equality rather than raw serialized key-order string comparison.
+
+**What I changed or corrected**
+
+- Fixed an initial oversight in `areSameDatabaseTarget()` inside `src/utils/test-database.ts` where comparing `(host, port, database)` before checking `supabaseProjectRef` falsely rejected two distinct Supabase projects sharing the same regional pooler hostname (`aws-0-<region>.pooler.supabase.com:6543/postgres`); updated it to compare `supabaseProjectRef` directly whenever both URLs identify Supabase projects.
+- Corrected the TypeScript return type on `BlockedTestStripeHttpClient.makeRequest()` in `src/config/stripe.ts` after an initial suggestion used `Stripe.HttpClientResponseInterface` (which is not exported on the `Stripe` namespace in Stripe SDK v23) instead of `Stripe.HttpClientResponse`, and updated `tests/hardening.test.ts` to inspect Stripe's wrapped `StripeConnectionError.detail.message` when verifying blocked test network calls.
+- Updated `buildSslConfig()` in `src/config/database.ts` after realizing unconditional CA enforcement would break local loopback PostgreSQL test databases, keeping strict `rejectUnauthorized: true` + CA enforcement for all remote connections while allowing plain local loopback connections unless `sslmode` explicitly requires TLS.

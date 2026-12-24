@@ -1,0 +1,24 @@
+run: npm run dev
+seed: npm run db:seed
+test: npm test
+
+base_url: http://localhost:3000
+
+endpoints:
+  - method: GET
+    path: /health
+
+  - method: GET
+    path: /ready
+
+  - method: POST
+    path: /generate
+
+  - method: GET
+    path: /usage
+
+  - method: POST
+    path: /checkout
+
+  - method: POST
+    path: /webhooks/stripe

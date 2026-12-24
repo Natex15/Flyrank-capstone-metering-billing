@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PoolClient } from "pg";
 import { pool } from "../src/config/database.js";
+import { logScriptError } from "../src/utils/safe-logger.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,15 +24,17 @@ async function runSeed(): Promise<void> {
       await client.query(sql);
       await client.query("COMMIT");
     } catch (error) {
-      await client.query("ROLLBACK");
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Ignore rollback error if connection dropped.
+      }
       throw error;
     }
 
     console.log("Seed data applied successfully.");
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Unknown seed error";
-    console.error("Seed runner failed:", message);
+    logScriptError("db_seed", "run_seed", error);
     process.exitCode = 1;
   } finally {
     client?.release();

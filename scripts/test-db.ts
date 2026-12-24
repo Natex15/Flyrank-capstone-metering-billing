@@ -1,4 +1,5 @@
 import { pool } from "../src/config/database.js";
+import { logScriptError, SafeScriptError } from "../src/utils/safe-logger.js";
 
 interface DbTestRow {
   current_time: Date;
@@ -15,16 +16,17 @@ async function testDatabaseConnection(): Promise<void> {
 
     const row = result.rows[0];
     if (!row) {
-      throw new Error("Database test query returned no rows.");
+      throw new SafeScriptError(
+        "EMPTY_RESULT",
+        "Database test query returned no rows.",
+      );
     }
 
     console.log("Database connection successful");
     console.log(`Database: ${row.database_name}`);
     console.log(`Current time: ${row.current_time.toISOString()}`);
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Unknown database error";
-    console.error("Database connection failed:", message);
+    logScriptError("db_test", "connect", error);
     process.exitCode = 1;
   } finally {
     await pool.end();

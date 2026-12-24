@@ -31,6 +31,7 @@ For full table definitions, constraints, indexes, triggers, and the ERD, see [Da
 | Method | Endpoint | Auth / Role | Purpose |
 | ------ | -------- | ----------- | ------- |
 | `GET` | `/health` | Public | Verify service availability |
+| `GET` | `/ready` | Public | Verify PostgreSQL readiness (`SELECT 1`) with bounded timeout |
 | `POST` | `/generate` | Supabase JWT (`member`, `owner`) | Simulate a billable AI request, enforce quotas, and record usage |
 | `GET` | `/usage` | Supabase JWT (`member`, `owner`) | Return current UTC monthly usage, remaining quotas, and usage costs |
 | `POST` | `/checkout` | Supabase JWT (`owner`) | Create a Stripe test-mode Checkout session for upgrading to `Pro` |

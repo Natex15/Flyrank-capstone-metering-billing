@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "db:test": "tsx scripts/test-db.ts",
+    "db:test:setup": "tsx scripts/setup-test-db.ts",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:seed": "tsx scripts/seed.ts",
     "db:stripe-price": "tsx scripts/configure-stripe-price.ts"

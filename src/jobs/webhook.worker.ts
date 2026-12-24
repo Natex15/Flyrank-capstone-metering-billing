@@ -12,6 +12,11 @@ import {
   sanitizeWebhookErrorMessage,
   StaleWebhookClaimError,
 } from "../services/webhook.service.js";
+import {
+  extractSafeErrorCode,
+  formatSafeLogLine,
+  redactSensitiveText,
+} from "../utils/safe-logger.js";
 
 export const DEFAULT_POLL_INTERVAL_MS = 2_000;
 export const DEFAULT_FIRST_RETRY_DELAY_MS = 10_000;
@@ -111,7 +116,14 @@ export async function processClaimedWebhookEvent(
 
       if (scheduled) {
         console.warn(
-          `[WEBHOOK_WORKER] Retry scheduled event=${event.stripeEventId} attempts=${event.attempts} delayMs=${retryDelayMs} reason=${safeMessage}`,
+          formatSafeLogLine("WEBHOOK_WORKER", {
+            operation: "retry_scheduled",
+            event: event.stripeEventId,
+            attempts: event.attempts,
+            delayMs: retryDelayMs,
+            code: extractSafeErrorCode(error),
+            reason: redactSensitiveText(safeMessage),
+          }),
         );
       }
 
@@ -201,7 +213,11 @@ export function startWebhookWorker(
         await runWorkerIteration(options);
       } catch (error) {
         console.error(
-          `[WEBHOOK_WORKER] Polling error: ${sanitizeWebhookErrorMessage(error)}`,
+          formatSafeLogLine("WEBHOOK_WORKER", {
+            operation: "poll",
+            code: extractSafeErrorCode(error),
+            reason: redactSensitiveText(sanitizeWebhookErrorMessage(error)),
+          }),
         );
       }
 

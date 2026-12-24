@@ -41,6 +41,7 @@ The `POST /webhooks/stripe` endpoint does not use Supabase access tokens or tena
 | Method | Endpoint | Authentication | Required Role | Purpose |
 | ------ | -------- | -------------- | ------------- | ------- |
 | GET | `/health` | Public | None | Check whether the service is running |
+| GET | `/ready` | Public | None | Verify PostgreSQL readiness (`SELECT 1`) with bounded timeout |
 | POST | `/generate` | Supabase access token | `member`, `owner` | Simulate a billable AI generation and record usage |
 | GET | `/usage` | Supabase access token | `member`, `owner` | Retrieve current monthly usage and calculated costs |
 | POST | `/checkout` | Supabase access token | `owner` | Create a Stripe Checkout session |

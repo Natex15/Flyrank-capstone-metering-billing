@@ -1,5 +1,21 @@
 # Verification Evidence
 
+## Verification Summary
+
+| Requirement | Evidence Section | Result |
+| --- | --- | --- |
+| Idempotent metering | [Authentication, Authorization, and Core Metering API](#authentication-authorization-and-core-metering-api) / [End-to-End Behavioral Acceptance Verification](#end-to-end-behavioral-acceptance-verification) | PASS |
+| Quota enforcement | [Authentication, Authorization, and Core Metering API](#authentication-authorization-and-core-metering-api) / [End-to-End Behavioral Acceptance Verification](#end-to-end-behavioral-acceptance-verification) | PASS |
+| Tenant isolation | [Live Supabase Authentication and Tenant Isolation Verification](#live-supabase-authentication-and-tenant-isolation-verification) | PASS |
+| Pricing calculations | [Usage Cost Calculation and Pricing Verification](#usage-cost-calculation-and-pricing-verification) | PASS |
+| Stripe Checkout | [Stripe Checkout Integration](#stripe-checkout-integration) | PASS |
+| Webhook processing | [Stripe Webhook Processing and Subscription Synchronization](#stripe-webhook-processing-and-subscription-synchronization) | PASS |
+| Background retries | [Webhook Automated Verification Suite](#webhook-automated-verification-suite) | PASS |
+| Database persistence | [Database Connection, Migrations, and Seed Data](#database-connection-migrations-and-seed-data) | PASS |
+| Readiness & graceful shutdown | [Operational Readiness, Sanitized Logging, and Graceful Shutdown](#operational-readiness-sanitized-logging-and-graceful-shutdown) | PASS |
+| Test isolation & secret protection | [Operational Readiness, Sanitized Logging, and Graceful Shutdown](#operational-readiness-sanitized-logging-and-graceful-shutdown) | PASS |
+| Clean installation | [Clean Installation Verification](#clean-installation-verification) | PASS |
+
 ## Environment Configuration and Secret Protection
 
 ### Git Ignore Check
@@ -25,7 +41,7 @@ Invalid environment configuration:
 - `npm run typecheck` — Passed (0 errors)
 - `npm run build` — Passed (0 errors)
 - Separate script and test typecheck (`tsc --ignoreConfig --noEmit ... tests/*.ts scripts/*.ts`) — Passed (0 errors)
-- `npm test -- --reporter=verbose` — Passed (6/6 test files, 99/99 tests passed: `tests/health.test.ts` 1/1, `tests/auth-and-errors.test.ts` 10/10, `tests/metering.test.ts` 18/18, `tests/checkout.test.ts` 27/27, `tests/webhook.test.ts` 27/27, `tests/pricing.test.ts` 16/16)
+- `npm test -- --reporter=verbose` — Passed (7/7 test files, 112/112 tests passed against isolated `TEST_DATABASE_URL`: `tests/health.test.ts` 4/4, `tests/auth-and-errors.test.ts` 10/10, `tests/hardening.test.ts` 10/10, `tests/metering.test.ts` 18/18, `tests/checkout.test.ts` 27/27, `tests/webhook.test.ts` 27/27, `tests/pricing.test.ts` 16/16)
 - `git diff --check` — Passed (no whitespace or formatting issues)
 
 ## Database Connection, Migrations, and Seed Data
@@ -521,3 +537,200 @@ Verified compiled `GET /usage` HTTP responses against live PostgreSQL rows using
      }
    }
    ```
+
+## Operational Readiness, Sanitized Logging, and Graceful Shutdown
+
+### Database Readiness Endpoint (`GET /ready`)
+
+Verified both healthy (`200 OK`) and unavailable (`503 Service Unavailable`) outcomes without authentication, without creating `usage_events`, and without making Stripe requests:
+
+- Live server `GET http://localhost:3000/health` (`200 OK`):
+  ```json
+  {"data":{"status":"ok","service":"usage-metering-billing-engine","timestamp":"2026-12-24T06:05:09.107Z"}}
+  ```
+- Live server `GET http://localhost:3000/ready` (`200 OK`):
+  ```json
+  {"data":{"status":"ready","database":"connected"}}
+  ```
+- Automated failure & bounded-timeout verification (`tests/health.test.ts`, 4/4 passed):
+  - Confirmed `200 OK` against PostgreSQL leaves `usage_events` count unchanged.
+  - Confirmed database errors return `503 Service Unavailable` with `{"error":{"code":"SERVICE_UNAVAILABLE","message":"Database is temporarily unavailable."}}`, zero leaked database credentials/URLs/error codes in the response body, and sanitized error log `[DATABASE_ERROR] operation=readiness_check code=28P01`.
+  - Confirmed stalled PostgreSQL queries reject cleanly within the bounded readiness timeout (`checkDatabaseReadiness(50)` rejected in `51ms`).
+
+### Test Environment Isolation and Sanitized Error Logging
+
+Verified dedicated test database isolation (`tests/setup.ts`, `src/utils/test-database.ts`, `scripts/setup-test-db.ts`) and centralized log sanitization (`src/utils/safe-logger.ts`):
+
+- **Missing `TEST_DATABASE_URL` rejected before importing application modules:**
+  ```text
+  Error: TEST_DATABASE_URL is required to run automated tests. Configure a dedicated PostgreSQL test database isolated from DATABASE_URL.
+  ```
+- **`TEST_DATABASE_URL` pointing to `DATABASE_URL` rejected before importing application modules:**
+  ```text
+  Error: TEST_DATABASE_URL must point to an isolated test database and must not target the same database as DATABASE_URL.
+  ```
+- **Automated hardening tests (`tests/hardening.test.ts`, 10/10 passed):**
+  - Confirmed normalization blocks identical targets across URL protocol (`postgres://` vs `postgresql://`), implicit/explicit default port `5432`, loopback aliases (`localhost`, `127.0.0.1`, `[::1]`), query parameters, differing credentials, and Supabase direct vs. pooler URLs targeting the same project reference, while allowing distinct Supabase projects sharing a regional pooler host or distinct local databases/ports.
+  - Confirmed `NODE_ENV=test` blocks unmocked live Stripe network requests immediately via `BlockedTestStripeHttpClient`.
+  - Confirmed `logDatabaseError`, `logServerError`, `logScriptError`, and `redactSensitiveText` omit raw dependency messages and strip Bearer tokens, `Authorization` headers, PostgreSQL URLs, Stripe secret keys, and webhook signing secrets:
+    ```text
+    [DATABASE_ERROR] operation=idle_client code=ECONNRESET
+    [DATABASE_ERROR] operation=http_request code=ECONNREFUSED method=POST path=/webhooks/stripe status=503
+    [SERVER_ERROR] operation=unhandled_request_error code=Error method=GET path=/boom status=500
+    [SCRIPT_ERROR] scope=db_stripe_price operation=configure_stripe_price code=StripeAuthenticationError
+    ```
+- **Application database isolation check after full `npm test` run:**
+  - Confirmed application Supabase database retained clean demo subscriptions (`Company A`: `Free`/`active`, `Company B`: `Free`/`active`) and `0` rows in `usage_events`, `webhook_events`, and `checkout_sessions`.
+
+### Graceful Shutdown Verification
+
+Started the compiled server (`node dist/server.js`), verified `GET /health` (`200 OK`) and `GET /ready` (`200 OK`), and sent `SIGINT` (`Ctrl+C`) to verify clean HTTP server, background worker, and PostgreSQL pool shutdown within the bounded 10-second timeout:
+
+```text
+Server running on http://localhost:3000
+Received SIGINT. Shutting down gracefully...
+Graceful shutdown complete.
+```
+
+Process exited cleanly with exit code `0` and empty stderr.
+
+## End-to-End Behavioral Acceptance Verification
+
+Executed all five behavioral acceptance probes against compiled Express routes and PostgreSQL using isolated temporary tenants (cleaned up after verification), complemented by live Stripe test-mode + `stripe listen` verification for Checkout and webhook synchronization:
+
+### Probe 1 — Idempotent Duplicate Billable Requests (`PASS`)
+
+- **Action:** Submitted two identical `POST /generate` requests with the same `Idempotency-Key` and body `{"inputTokens":400,"cachedInputTokens":100,"outputTokens":200,"reasoningTokens":50}`.
+- **Expected Outcome:** Both return `200 OK` with identical payload data and `eventId`; strictly `1` `usage_events` row persisted.
+- **Actual HTTP Responses:** Request 1 -> `200 OK`, Request 2 -> `200 OK` (`deepEqualResponses: true`, same `eventId`):
+  ```json
+  {
+    "data": {
+      "eventId": "<redacted-event-uuid>",
+      "consumed": { "apiCalls": 1, "tokens": 600 },
+      "usage": {
+        "apiCalls": { "used": 1, "limit": 1000, "remaining": 999 },
+        "tokens": { "used": 600, "limit": 100000, "remaining": 99400 }
+      }
+    }
+  }
+  ```
+- **Database Verification:** `SELECT COUNT(*), SUM(api_calls), SUM(input_tokens + output_tokens) FROM usage_events WHERE tenant_id = $1;` -> `row_count: 1`, `api_calls: 1`, `total_tokens: 600`.
+- **Result:** `PASS`
+
+### Probe 2 — Exact Quota Boundary Acceptance and Excess Rejection (`PASS`)
+
+- **Action:** On an isolated tenant with a `2` API calls / `500` tokens monthly plan, submitted request 1 (`300` tokens), request 2 (`200` tokens, reaching exact `2/2` calls and `500/500` tokens), and request 3 (`20` tokens, exceeding quota).
+- **Expected Outcome:** Requests 1 and 2 succeed (`200 OK`, `remaining: 0`); request 3 is rejected with `429 Too Many Requests` and positive `Retry-After`, with no partial usage recorded.
+- **Actual HTTP Responses:**
+  - Request 1: `200 OK`
+  - Request 2 (boundary): `200 OK` — `usage: { apiCalls: { used: 2, limit: 2, remaining: 0 }, tokens: { used: 500, limit: 500, remaining: 0 } }`
+  - Request 3 (excess): `429 Too Many Requests` (`Retry-After` header present and positive):
+    ```json
+    {
+      "error": {
+        "code": "API_QUOTA_EXCEEDED",
+        "message": "Monthly API call quota exceeded.",
+        "details": {
+          "used": 2,
+          "limit": 2,
+          "requested": 1,
+          "remaining": 0,
+          "resetAt": "2027-01-01T00:00:00.000Z"
+        }
+      }
+    }
+    ```
+- **Database Verification:** `SELECT COUNT(*), SUM(api_calls), SUM(input_tokens + output_tokens) FROM usage_events WHERE tenant_id = $1;` -> `row_count: 2`, `api_calls: 2`, `total_tokens: 500`.
+- **Result:** `PASS`
+
+### Probe 3 — Stripe Checkout Completion Upgrades Free to Pro (`PASS`)
+
+- **Action:** Initiated `POST /checkout` (`{"plan":"Pro"}`) for a `Free`-plan owner, delivered signed `checkout.session.completed` webhook to `POST /webhooks/stripe`, and ran the background worker reconciliation (verified both live in Stripe Test Mode with `stripe listen` as documented in [Live Stripe Test-Mode Webhook Upgrade and Lifecycle Verification (Sanitized)](#live-stripe-test-mode-webhook-upgrade-and-lifecycle-verification-sanitized) and in the compiled acceptance suite).
+- **Expected Outcome:** Checkout returns `200 OK` without immediately mutating `subscriptions`; webhook processing upgrades the tenant atomically from `Free` to `Pro` (`10,000` API calls / `1,000,000` tokens).
+- **Actual HTTP Responses:** `POST /checkout` -> `200 OK`, `POST /webhooks/stripe` -> `200 OK` (`{"received":true}`), worker status -> `"processed"`, subsequent `GET /usage` -> `200 OK`:
+  ```json
+  {
+    "plan": "Pro",
+    "subscriptionStatus": "active",
+    "usage": {
+      "apiCalls": { "used": 0, "limit": 10000, "remaining": 10000 },
+      "tokens": { "used": 0, "limit": 1000000, "remaining": 1000000 }
+    }
+  }
+  ```
+- **Database Verification:** `subscriptions` joined with `plans` -> `plan: "Pro"`, `status: "active"`, `has_stripe_sub: true`, `sync_version: 1`.
+- **Result:** `PASS`
+
+### Probe 4 — Forged Webhook Rejection and Valid Event Replay Protection (`PASS`)
+
+- **Action:** Submitted a forged `Stripe-Signature` payload to `POST /webhooks/stripe` (verified both live against `node dist/server.js` and in the compiled acceptance run), and replayed the exact same validly signed `checkout.session.completed` event after initial processing.
+- **Expected Outcome:** Forged signature returns `400 INVALID_WEBHOOK_SIGNATURE` with `0` rows stored; replaying the valid event returns `200 OK` without reprocessing or duplicating rows.
+- **Actual HTTP Responses:**
+  - Forged webhook: `400 Bad Request`:
+    ```json
+    {"error":{"code":"INVALID_WEBHOOK_SIGNATURE","message":"Stripe webhook signature verification failed."}}
+    ```
+  - Valid event replay: `200 OK` (`{"received":true}`), subsequent worker poll -> `null` (no pending event).
+- **Database Verification:** Querying `webhook_events` for both forged and valid event IDs returned strictly `1` row (only the valid event): `status: "processed"`, `attempts: 1`, `has_processed_at: true`.
+- **Result:** `PASS`
+
+### Probe 5 — Cached Input and Reasoning Tokens Exact Cost Calculation (`PASS`)
+
+- **Action:** Submitted `POST /generate` with `{"inputTokens":1800,"cachedInputTokens":600,"outputTokens":950,"reasoningTokens":250}`, then queried `GET /usage`.
+- **Expected Outcome:** `1` API call (`1,000`) + `1,200` fresh input (`2,400`) + `600` cached input (`600`) + `950` output including `250` reasoning charged once (`7,600`) = `11,600` microdollars (`$0.0116`).
+- **Actual HTTP Responses:** `POST /generate` -> `200 OK`, `GET /usage` -> `200 OK`:
+  ```json
+  {
+    "usage": {
+      "apiCalls": { "used": 1, "limit": 1000, "remaining": 999 },
+      "tokens": { "used": 2750, "limit": 100000, "remaining": 97250 }
+    },
+    "cost": {
+      "status": "calculated",
+      "currency": "USD",
+      "unit": "microdollars",
+      "apiCalls": 1000,
+      "tokens": 10600,
+      "total": 11600
+    }
+  }
+  ```
+- **Database Verification:** `usage_events` row confirmed `api_calls: 1`, `input_tokens: 1800`, `cached_input_tokens: 600`, `output_tokens: 950`, `reasoning_tokens: 250`.
+- **Result:** `PASS`
+
+## Clean Installation Verification
+
+Verified clean dependency installation, TypeScript compilation, build output, application database connectivity/migrations/seeds, isolated test database setup, and full automated test suite execution on Node.js `v24.14.1` and npm `11.21.3`:
+
+```text
+$ npm ci
+added 167 packages, and audited 168 packages in 1s
+found 0 vulnerabilities
+
+$ npm run typecheck
+(0 errors)
+
+$ npm run build
+(0 errors)
+
+$ npm run db:test
+Database connection successful
+Database: postgres
+Current time: 2026-12-24T06:04:17.200Z
+
+$ npm run db:migrate
+0 migrations applied.
+
+$ npm run db:seed
+Seed data applied successfully.
+
+$ npm run db:test:setup
+Test database: 0 migrations applied.
+Test database seed data applied successfully.
+
+$ npm test
+Test Files  7 passed (7)
+     Tests  112 passed (112)
+  Duration  3.66s
+```

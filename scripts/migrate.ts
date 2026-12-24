@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PoolClient } from "pg";
 import { pool } from "../src/config/database.js";
+import { logScriptError } from "../src/utils/safe-logger.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -62,12 +63,14 @@ async function runMigrations(): Promise<void> {
         );
         await client.query("COMMIT");
       } catch (error) {
-        await client.query("ROLLBACK");
-        throw new Error(
-          `Migration ${filename} failed: ${
-            error instanceof Error ? error.message : "Unknown database error"
-          }`,
-        );
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // Ignore rollback error if connection dropped.
+        }
+        logScriptError("db_migrate", "apply_migration", error, { filename });
+        process.exitCode = 1;
+        return;
       }
 
       console.log(`Applied ${filename}`);
@@ -80,9 +83,7 @@ async function runMigrations(): Promise<void> {
     const label = appliedCount === 1 ? "migration" : "migrations";
     console.log(`${appliedCount} ${label} applied.`);
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Unknown migration error";
-    console.error("Migration runner failed:", message);
+    logScriptError("db_migrate", "run_migrations", error);
     process.exitCode = 1;
   } finally {
     client?.release();

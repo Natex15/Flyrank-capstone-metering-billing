@@ -76,12 +76,34 @@ const stripeWebhookSecretSchema = z
     "STRIPE_WEBHOOK_SECRET must be a Stripe webhook signing secret starting with whsec_",
   );
 
+const optionalPostgresUrlSchema = z.preprocess(
+  (value) => (value === "" ? undefined : value),
+  z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => {
+      try {
+        const parsed = new URL(value);
+        return (
+          (parsed.protocol === "postgresql:" ||
+            parsed.protocol === "postgres:") &&
+          Boolean(parsed.hostname)
+        );
+      } catch {
+        return false;
+      }
+    }, "TEST_DATABASE_URL must be a valid PostgreSQL connection URL")
+    .optional(),
+);
+
 const envSchema = z.object({
   PORT: portSchema,
   NODE_ENV: z
     .enum(["development", "test", "production"])
     .default("development"),
   DATABASE_URL: postgresUrlSchema,
+  TEST_DATABASE_URL: optionalPostgresUrlSchema,
   SUPABASE_URL: httpsUrlSchema,
   SUPABASE_PUBLISHABLE_KEY: z
     .string()

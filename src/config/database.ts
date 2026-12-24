@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Pool } from "pg";
+import { Pool, type PoolConfig } from "pg";
+import { logDatabaseError } from "../utils/safe-logger.js";
+import { isLoopbackDatabaseUrl } from "../utils/test-database.js";
 import { env } from "./env.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -11,9 +13,11 @@ const defaultSupabaseCaPath = path.resolve(
   "../../database/certs/prod-ca-2021.crt",
 );
 
-function buildConnectionString(rawUrl: string): string {
+const EXPLICIT_TLS_MODES = new Set(["require", "verify-ca", "verify-full"]);
+
+export function buildConnectionString(rawUrl: string): string {
   const url = new URL(rawUrl);
-  // Manage TLS explicitly via the Pool ssl option so URL SSL params cannot override it.
+  // Manage TLS explicitly via the Pool ssl option so URL SSL params cannot weaken remote TLS.
   for (const parameter of [
     "sslmode",
     "sslcert",
@@ -26,9 +30,26 @@ function buildConnectionString(rawUrl: string): string {
   return url.toString();
 }
 
-function buildSslConfig(): { rejectUnauthorized: true; ca?: string } {
+export function buildSslConfig(
+  rawUrl: string,
+  caPathOverride?: string,
+): false | { rejectUnauthorized: true; ca?: string } {
+  const parsed = new URL(rawUrl);
+
+  if (isLoopbackDatabaseUrl(rawUrl)) {
+    const sslMode = parsed.searchParams.get("sslmode")?.trim().toLowerCase();
+    if (!sslMode || !EXPLICIT_TLS_MODES.has(sslMode)) {
+      return false;
+    }
+
+    return {
+      rejectUnauthorized: true,
+      ...(caPathOverride ? { ca: readFileSync(caPathOverride, "utf8") } : {}),
+    };
+  }
+
   const caPath =
-    env.DATABASE_SSL_CA_PATH ??
+    caPathOverride ??
     (existsSync(defaultSupabaseCaPath) ? defaultSupabaseCaPath : undefined);
 
   return {
@@ -37,14 +58,23 @@ function buildSslConfig(): { rejectUnauthorized: true; ca?: string } {
   };
 }
 
-export const pool = new Pool({
-  connectionString: buildConnectionString(env.DATABASE_URL),
-  max: 5,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 20000,
-  ssl: buildSslConfig(),
-});
+export function buildDatabasePoolConfig(
+  rawUrl: string,
+  caPathOverride?: string,
+): PoolConfig {
+  return {
+    connectionString: buildConnectionString(rawUrl),
+    max: 5,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 20000,
+    ssl: buildSslConfig(rawUrl, caPathOverride),
+  };
+}
+
+export const pool = new Pool(
+  buildDatabasePoolConfig(env.DATABASE_URL, env.DATABASE_SSL_CA_PATH),
+);
 
 pool.on("error", (err) => {
-  console.error("Unexpected idle PostgreSQL client error:", err.message);
+  logDatabaseError("idle_client", err);
 });
